@@ -1,4 +1,5 @@
 # ICM 网络连接管理器
+本项目仍处于测试阶段
 
 [下载 1.0.4 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.4) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.4.md) · [安装与验签](docs/installer.md)
 
