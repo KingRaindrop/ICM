@@ -1,0 +1,7 @@
+* text=auto
+*.cmd text eol=crlf
+*.png binary
+*.bmp binary
+*.ico binary
+# The release verifier compares the guide to the packaged bytes.
+installer/Guide.html -text whitespace=cr-at-eol
