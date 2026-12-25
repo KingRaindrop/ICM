@@ -125,7 +125,7 @@ DWORD Window::noticeWait(ULONGLONG now){
 // Opt-in, local diagnostics. Never concatenate arbitrary OS error messages,
 // connection fields, paths or the current query into a feedback report.
 wstring Window::report() const {
-    return wstring(L"ICM ")+version+L" Beta · Windows x64 · "+edition+
+    return wstring(L"ICM ")+version+L" · Windows x64 · "+edition+
         L"\r\n界面缩放 "+to_wstring(int(std::round(scale*100)))+L"% · "+
         (darkMode?L"深色":L"浅色")+L" · 刷新间隔 "+to_wstring(periods[period])+L" 秒"+
         L"\r\n本次窗口异常计数（读取 / 绘图 / 管理）  "+to_wstring(scanFailures)+L" / "+

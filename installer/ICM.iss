@@ -24,7 +24,7 @@
 #define SetupKey Root + "\Setup"
 #define GuideHash GetSHA256OfFile("Guide.html")
 #define ProgramHash GetSHA256OfFile(Program)
-#define WizardVersion AppVersion + " Beta"
+#define WizardVersion AppVersion
 
 [Setup]
 AppId={#Identity}

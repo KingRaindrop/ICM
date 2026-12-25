@@ -1,20 +1,20 @@
-# ICM 1.0.10 Beta 深度检查与验证记录
+# ICM 1.0.10 正式版深度检查与验证记录
 
 ## Windows x64 发行验证
 
-[下载 1.0.10 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [安装与验签](installer.md) · [更新日志](../CHANGELOG.md)
+[下载](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [安装与验签](installer.md) · [更新日志](../CHANGELOG.md)
 
 本版沿用 ICM Software 自签名证书，未使用受信任的时间戳。Windows 可能提示警告。请核对签名和文件摘要，无需将证书导入受信任的根证书库。
 
 | 文件 | SHA-256 |
 | --- | --- |
-| `ICM-Setup-1.0.10-x64.exe` | `38d7d1cbe1dd83c264b4bfc8ef469ef64ccb44b1c3bbb2636352b80550ed5969` |
-| `ICM-Portable-1.0.10-x64.zip` | `5671ecade7f5cc962b912892626024a9b93d367cd3eb3cbc5902f8eacad7b413` |
-| ZIP 中的 `ICM.exe` | `8f6e2bb63b3c1e3a90b79bc391e866c6363b38a59f63ebcb339b507bbc7d00d7` |
+| `ICM-Setup-1.0.10-x64.exe` | `bd24b76d2851fa34f8204a6fa3326fbf6f2d3630bde5cd800a64098ae74c730f` |
+| `ICM-Portable-1.0.10-x64.zip` | `3730767edddd772ef96b70446cab19e0952168fb7a8fa1e26d077faccc2b9865` |
+| ZIP 中的 `ICM.exe` | `ee16430403a0d66b1a9f189462902cce5e1dc26c180a23ae4ec5c92d5d0f2f7e` |
 
-- 最终复测使用的 72 份源码、资源、脚本及测试文件与最后一轮验收一致。33 组交互测试和 100 万步离线压力测试通过。
+- 正式版去除了界面、安装向导和离线指南中的 Beta 标识。复测与签名构建使用相同的源码和资源。33 组交互测试和 100 万步离线压力测试通过。
 - 签名构建通过版本、架构、签名、ZIP 内容及摘要校验。9 项反向测试均按预期拒绝了错误指纹、字节改动或缺少离线指南的文件。
-- 当前权限不足以枚举真实防火墙规则，相关实机检查跳过。管理操作使用模拟对象验证。安装和升级测试使用隔离标识，未用本次签名包覆盖用户的现有安装。
+- 当前权限不足以枚举真实防火墙规则，相关实机检查跳过。管理操作使用模拟对象验证。中英文安装向导及文件安装、升级、回滚和卸载测试通过。安装测试使用隔离标识，未用本次签名包覆盖用户的现有安装。
 
 初次检查之后的四次复查分别记录在[交互与安装复查](validation-1.0.10-followup.md)、[故障恢复](validation-1.0.10-recovery.md)、[列表与绘制](validation-1.0.10-swarm.md)和[最终稳定性与性能复查](validation-1.0.10-resilience.md)中。
 

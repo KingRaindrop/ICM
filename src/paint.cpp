@@ -432,7 +432,7 @@ void Window::options(){
     setting(glyph::tray,L"最小化和关闭",L"收起到系统托盘，停止刷新网络列表");
     button(Quit,box(right-153,y+sh/2-20,130,40),glyph::power,L"退出 ICM",5);
     y+=sh+(compact?10.f:19.f);
-    g.text(wstring(L"ICM    ")+version+L" Beta    ·    Windows 原生"+edition,box(x+10,y,span-185,28),15,t.text,Left,true);
+    g.text(wstring(L"ICM    ")+version+L"    ·    Windows 原生"+edition,box(x+10,y,span-185,28),15,t.text,Left,true);
     button(About,box(right-153,y-3,130,36),glyph::info,L"关于与反馈",5);
     g.text(L"点击托盘图标或再次打开程序即可返回主窗口。退出 ICM 会解除临时阻断，保留防火墙规则。",
            box(x+10,y+29,span-20,23),13,t.muted);
@@ -448,7 +448,7 @@ void Window::aboutPanel(){
     g.pill(panel,27,t.surface);
     g.logo(box(x0,top+28,52,52),accents[accent].light);
     g.text(L"ICM 网络连接管理器",box(x0+70,top+21,dw-164,36),21,t.text,Left,true);
-    g.text(wstring(version)+L" Beta    ·    Windows x64    ·    "+edition,
+    g.text(wstring(version)+L"    ·    Windows x64    ·    "+edition,
            box(x0+70,top+56,dw-164,24),14,t.muted);
     button(DetailClose,box(r-28,top+18,36,36),glyph::close,L"",4);
     g.line(x0,top+101,r,top+101,t.divider);

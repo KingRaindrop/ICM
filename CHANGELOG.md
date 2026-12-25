@@ -1,10 +1,10 @@
 # ICM 更新日志
 
-## 1.0.10 Beta
+## 1.0.10（首个正式版）
 
-[下载 Windows x64 版本](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [发行验证](docs/validation-1.0.10.md) · [安装与验签](docs/installer.md)
+[下载](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [发行验证](docs/validation-1.0.10.md) · [安装与验签](docs/installer.md)
 
-本次 GitHub 发布汇总了 1.0.5 之后的改动。1.0.6 至 1.0.9 为本地测试版本，详细改动见下文。
+本次发布汇总了 1.0.5 Beta 之后的改动。1.0.6 至 1.0.9 为本地测试版本，详细改动见下文。
 
 - 采集不同网络表时重新核对进程。发现同一个 PID 已换进程时，丢弃较早实例的记录，防止错误归组。包含重音字母、希腊文或西里尔字母的程序路径使用一致的大小写比较。
 - 读取规则时收到“查看程序连接”请求，会在当前读取结束后处理最新的路径。区分收起到托盘和退出，避免丢失请求或在退出时重开窗口。

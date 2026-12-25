@@ -1,7 +1,6 @@
 # ICM 网络连接管理器
-本项目仍处于测试阶段
 
-[下载 1.0.10 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.10.md) · [安装与验签](docs/installer.md)
+[**下载**](https://github.com/KingRaindrop/ICM/releases/latest) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.10.md) · [安装与验签](docs/installer.md)
 
 ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP 本地端点，终止单条 IPv4 TCP 连接，或对指定目标设置临时阻断和防火墙规则。要求 Windows 10 1709 或更高版本。安装和日常查看使用当前账户权限，管理网络连接和系统规则时按需请求管理员授权。
 
@@ -9,16 +8,11 @@ ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP �
 
 应用主界面截图来自 1.0.3 Beta，连接和进程使用演示数据。[浅色主题](docs/theme-light.png) · [深色主题](docs/theme-dark.png) · [关于与反馈](docs/about.png)
 
-## 安装版与便携版
+## 安装与更新
 
-从 [GitHub Releases](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) 的 Assets 下载所需版本。1.0.10 Beta 沿用 1.0.4 的 **ICM Software 自签名证书**。Windows 默认不信任该证书，SmartScreen 仍可能提示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
+ICM 1.0.10 是首个正式版。升级前请先从系统托盘退出 ICM。安装、更新和卸载步骤见[使用说明](docs/installer.md)。
 
-- **安装版**　双击 `ICM-Setup-1.0.10-x64.exe`。默认路径为 `%LOCALAPPDATA%\Programs\ICM`。首次安装请选择空的本地目录。默认创建开始菜单快捷方式并安装离线指南，也可勾选桌面快捷方式和 EXE 文件右键菜单。安装器跟随 Windows 界面语言，也可指定 `/LANG=zh` 或 `/LANG=en`。
-- **便携版**　将 `ICM-Portable-1.0.10-x64.zip` 解压到可写目录，运行其中的 `ICM.exe`。更新或删除便携版前先从托盘退出。需要保留偏好时，请备份同目录的 `ICM.settings.ini`。
-- 右键菜单中的「在 ICM 中查看网络连接」按文件路径筛选进程。不会运行选中的 EXE。在 Windows 11 中该命令可能位于「显示更多选项」。
-- 升级、修复或卸载之前先从托盘退出安装版。新版沿用原目录和选择，同版本进入修复，低版本拒绝覆盖。可从 Windows 设置的「应用」列表卸载。交互卸载可选择逐条查看并解除 ICM 规则。默认与静默卸载保留持久规则。
-
-1.0.4 安装向导演示截图 · [中文界面](docs/installer-zh.png) · [English](docs/installer-en.png) · [安装进度](docs/installer-progress.png) · [打包与实测说明](docs/installer.md)
+本版使用 **ICM Software 自签名证书**。Windows 可能显示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
 
 ## 快速使用
 

@@ -1,6 +1,6 @@
-# ICM 1.0.10 Beta 安装、升级与卸载
+# ICM 1.0.10 正式版安装、升级与卸载
 
-[下载 Windows x64 发行包](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [本版验证记录](validation-1.0.10.md) · [性能与稳定性复查](validation-1.0.10-resilience.md)
+[下载](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [本版验证记录](validation-1.0.10.md) · [性能与稳定性复查](validation-1.0.10-resilience.md)
 
 | 发行文件 | 内容 |
 |---|---|
