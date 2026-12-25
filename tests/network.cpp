@@ -104,15 +104,19 @@ void checkSameExecutable() {
     const auto groups = icm::project(rows, {}, 0, -1, false, 0, exe, icm::ViewKind::Groups);
     std::vector<std::size_t> parentEndpoints;
     for (auto index : pathView.rows)
-        require(CompareStringOrdinal(rows.at(index).path.c_str(), -1, exe.c_str(), -1, TRUE) == CSTR_EQUAL,
+        require(CompareStringOrdinal(rows.at(index).path().c_str(), -1, exe.c_str(), -1, TRUE) == CSTR_EQUAL,
                 "path view admitted an unrelated program");
     for (DWORD pid : {parent, pi.dwProcessId}) {
         const auto birth = creationTime(pid == parent ? GetCurrentProcess() : pi.hProcess);
         const auto byPid = icm::project(rows, {}, 0, -1, false, pid);
+        require(!byPid.rows.empty(), "missing process endpoints");
+        const auto& first = rows.at(byPid.rows.front());
         bool listener = false, datagram = false;
         for (auto index : byPid.rows) {
             const auto& c = rows.at(index);
             require(c.pid == pid && c.birth == birth, "PID view crossed process identities");
+            require(&first.name() == &c.name() && &first.path() == &c.path(),
+                    "same PID did not share its display metadata");
             require(std::find(pathView.rows.begin(), pathView.rows.end(), index) != pathView.rows.end(),
                     "path view omitted an instance");
             if (c.v6 || c.local != L"127.0.0.1" || !c.localPort || !c.remote.empty()) continue;
@@ -177,7 +181,7 @@ icm::Connection checkFamily(bool v6) {
                 && c.local == loopback && c.remote == (remote ? loopback : L"") && c.state == state;
         });
         require(it != rows.end(), "missing endpoint");
-        require(it->birth && !it->name.empty() && it->path.ends_with(it->name), "process metadata");
+        require(it->birth && !it->name().empty() && it->path().ends_with(it->name()), "process metadata");
         require(icm::isCurrent(*it), "current endpoint not found");
         require(!icm::stateName(*it).empty(), "empty state");
         return *it;
@@ -185,6 +189,8 @@ icm::Connection checkFamily(bool v6) {
     auto listener = find(true, serverPort, 0, 2);
     auto datagram = find(false, udpPort, 0, 0);
     auto connection = find(true, clientPort, serverPort, 5);
+    require(&connection.name() == &listener.name() && &connection.path() == &datagram.path(),
+            "same PID did not share fresh TCP and UDP metadata");
     require(connection.birth == creationTime(GetCurrentProcess()), "connection creation identity mismatch");
     for (int round = 0; round < 3; ++round) {
         error = L"previous scan error";
@@ -194,8 +200,7 @@ icm::Connection checkFamily(bool v6) {
             auto it = std::find(display.begin(), display.end(), *item);
             require(it != display.end(), "display and fresh metadata differ");
             // Altering returned values must not change the cache or the next scan.
-            it->path.clear();
-            it->name.clear();
+            it->image = {};
             it->birth = 0;
         }
     }

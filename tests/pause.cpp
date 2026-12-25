@@ -99,7 +99,7 @@ DWORD WINAPI FwpmFilterDeleteById0(HANDLE handle, UINT64 id) {
 
 int main() {
     const icm::Connection v4{true, false, 300, 5, 52525, 443, 1,
-                             L"192.0.2.1", L"198.51.100.2", L"test.exe", L"C:\\test.exe"};
+                             L"192.0.2.1", L"198.51.100.2", {L"test.exe", L"C:\\test.exe"}};
     auto v6 = v4;
     v6.v6 = true;
     v6.local = L"2001:db8::1";

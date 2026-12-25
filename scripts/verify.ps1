@@ -54,10 +54,10 @@ function Assert-ReleasePE([string]$Path) {
 function Assert-PortableArchive([string]$Path, [string]$PortableHash) {
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
-        $expected = @{'ICM.exe' = $PortableHash}
-        if ($zip.Entries.Count -eq 2) {
-            $guide = Join-Path $root 'installer\Guide.html'
-            $expected['Guide.html'] = (Get-FileHash -LiteralPath $guide -Algorithm SHA256).Hash
+        $guide = Join-Path $root 'installer\Guide.html'
+        $expected = @{
+            'ICM.exe' = $PortableHash
+            'Guide.html' = (Get-FileHash -LiteralPath $guide -Algorithm SHA256).Hash
         }
         if ($zip.Entries.Count -ne $expected.Count) { throw 'Unexpected portable ZIP entry count' }
         foreach ($entry in $zip.Entries) {

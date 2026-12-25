@@ -35,11 +35,11 @@ bool matches(const Connection& c, const wstring& query) {
             text.c_str(), static_cast<int>(text.size()), query.c_str(),
             static_cast<int>(query.size()), TRUE) >= 0;
     };
-    return contains(c.name) || contains(c.path) || contains(std::to_wstring(c.pid))
+    return contains(c.name()) || contains(c.path()) || contains(std::to_wstring(c.pid))
         || contains(localText(c)) || (!c.remote.empty() && contains(remoteText(c)));
 }
 
-int priority(const Connection& c) {
+unsigned char priority(const Connection& c) {
     if (!established(c)) return 2;
     return c.remote == L"::1" || c.remote.starts_with(L"127.") || c.remote.starts_with(L"::ffff:127.")
         ? 1 : 0;
@@ -49,17 +49,25 @@ template<class T>
 int order(const T& a, const T& b) { return a < b ? -1 : b < a ? 1 : 0; }
 
 int compareName(const Connection& a, const Connection& b) {
-    return CompareStringOrdinal(a.name.c_str(), -1, b.name.c_str(), -1, TRUE) - CSTR_EQUAL;
+    const auto& left = a.name();
+    const auto& right = b.name();
+    if (&left == &right) return 0;
+    return CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                                right.data(), static_cast<int>(right.size()), TRUE) - CSTR_EQUAL;
 }
 
-bool defaultOrder(const Connection& a, const Connection& b, bool namesEqual = false) {
-    if (int delta = order(priority(a), priority(b))) return delta < 0;
+bool withinPriority(const Connection& a, const Connection& b, bool namesEqual = false) {
     if (!namesEqual) {
         if (int delta = compareName(a, b)) return delta < 0;
     }
     // API row order is not stable. Always break ties by process and endpoints.
     return std::tie(a.pid, a.tcp, a.v6, a.local, a.localPort, a.remote, a.remotePort, a.state)
          < std::tie(b.pid, b.tcp, b.v6, b.local, b.localPort, b.remote, b.remotePort, b.state);
+}
+
+bool defaultOrder(const Connection& a, const Connection& b, bool namesEqual = false) {
+    if (int delta = order(priority(a), priority(b))) return delta < 0;
+    return withinPriority(a, b, namesEqual);
 }
 
 int compareColumn(const Connection& a, const Connection& b, int sort) {
@@ -90,23 +98,33 @@ View project(const std::vector<Connection>& source, const wstring& query,
     };
     const auto hit = [&](const Connection& c) {
         return onlyPath.empty() ? matches(c, query) :
-            CompareStringOrdinal(onlyPath.c_str(), -1, c.path.c_str(), -1, TRUE) == CSTR_EQUAL;
+            CompareStringOrdinal(onlyPath.c_str(), -1, c.path().c_str(), -1, TRUE) == CSTR_EQUAL;
     };
 
     if (kind == ViewKind::Rows) {
         std::unordered_set<unsigned> pids;
         view.rows.reserve(source.size());
+        // Default sorting otherwise checks the same remote address for
+        // loopback on every comparison. Only retain ranks while sorting.
+        std::vector<unsigned char> ranks;
+        if (sort < 0) ranks.resize(source.size());
         for (std::size_t i = 0; i < source.size(); ++i) {
             const auto& c = source[i];
             tally(c);
             if (c.pid) pids.insert(c.pid);
-            if ((!onlyPid || c.pid == onlyPid) && accepts(c, filter) && hit(c))
+            if ((!onlyPid || c.pid == onlyPid) && accepts(c, filter) && hit(c)) {
+                if (sort < 0) ranks[i] = priority(c);
                 view.rows.push_back(i);
+            }
         }
         view.processes = static_cast<unsigned>(pids.size());
         std::sort(view.rows.begin(), view.rows.end(), [&](std::size_t lhs, std::size_t rhs) {
             const auto& a = source[lhs];
             const auto& b = source[rhs];
+            if (sort < 0) {
+                if (ranks[lhs] != ranks[rhs]) return ranks[lhs] < ranks[rhs];
+                return withinPriority(a, b);
+            }
             if (int delta = compareColumn(a, b, sort)) return descending ? delta > 0 : delta < 0;
             return defaultOrder(a, b, sort == 0);
         });

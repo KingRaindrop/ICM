@@ -179,11 +179,11 @@ void Window::badge(Box r,const wstring& title,Color ink,Color fill){
 }
 void Window::avatar(const Connection& c,float l,float y,float size) {
     const auto r=box(l,y-size/2,size,size);
-    if(!g.appIcon(c.path,r)){
-        auto hue=c.name.size()%3;
+    if(!g.appIcon(c.path(),r)){
+        auto hue=c.name().size()%3;
         g.pill(r,size*.31f,hue==1?t.liveBg:hue==2?t.blueBg:t.selected);
         if(!c.pid || c.pid==4) g.icon(glyph::pc,r,15,t.muted);
-        else g.text(c.name.substr(0,1),r,int(size*.55f),hue==1?t.live:hue==2?t.blue:t.onSelected,Center,true);
+        else g.text(c.name().substr(0,1),r,int(size*.55f),hue==1?t.live:hue==2?t.blue:t.onSelected,Center,true);
     }
 }
 
@@ -206,7 +206,7 @@ void Window::row(int pos,Box r,bool recordHit){
     auto cell=[&](int i){return box(x+cols[i]+10,r.top,cols[i+1]-cols[i]-13,height(r));};
     auto app=[&](const Connection& c){
         avatar(c,x+21,mid,24);
-        g.text(c.name,box(x+55,r.top,cols[1]-52,height(r)),14,t.text,Left,true);
+        g.text(c.name(),box(x+55,r.top,cols[1]-52,height(r)),14,t.text,Left,true);
         g.text(to_wstring(c.pid),cell(1),14,t.muted);
     };
     if(page==Connections){
@@ -234,7 +234,7 @@ void Window::row(int pos,Box r,bool recordHit){
         if(temp){
             const auto& job=tasks[pos];
             const auto& c=job.job.connection;
-            g.text(c.name,box(x+21,r.top,cols[1]-13,height(r)),14,t.text,Left,true);
+            g.text(c.name(),box(x+21,r.top,cols[1]-13,height(r)),14,t.text,Left,true);
             g.text(remoteText(c),cell(1),14,t.text);
             g.text(L"临时阻断",cell(2),14,t.muted);
             auto secs=std::max(0,60-int((GetTickCount64()-job.since)/1000));
@@ -463,7 +463,7 @@ void Window::dialog(){
     float left=l+27,right=l+dw-27;
     if(rule) g.icon(glyph::shield,box(left,y+20,36,38),28,t.primary);
     else avatar(c,left,y+40,36);
-    g.text(rule?L"出站拦截规则":c.name,box(left+50,y+15,390,46),21,t.text,Left,true);
+    g.text(rule?L"出站拦截规则":c.name(),box(left+50,y+15,390,46),21,t.text,Left,true);
     button(DetailClose,box(right-30,y+19,36,36),glyph::close,L"",4);
     auto info=[&](float dy,const wchar_t* label,const wstring& s,int copyId=0){
         g.text(label,box(left,y+dy,90,34),14,t.muted);
@@ -480,9 +480,9 @@ void Window::dialog(){
         button(DeleteRule,box(right-142,y+267,142,40),glyph::remove,L"解除拦截",3);
         return;
     }
-    info(77,L"程序路径",c.path.empty()?L"无法读取路径":c.path,c.path.empty()?0:ClipPath);
+    info(77,L"程序路径",c.path().empty()?L"无法读取路径":c.path(),c.path().empty()?0:ClipPath);
     info(111,L"进程 ID",to_wstring(c.pid));
-    bool program=c.pid>4 && c.birth && !c.path.empty() && validateRule({{},c.path,{}}).empty();
+    bool program=c.pid>4 && c.birth && !c.path().empty() && validateRule({{},c.path(),{}}).empty();
     if(app){
         info(145,L"管理范围",L"同一路径下运行的所有程序实例");
         g.text(L"按进程查看时只显示当前 PID 的连接。禁止程序联网会影响其他实例。",

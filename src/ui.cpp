@@ -378,7 +378,7 @@ void Window::choose(int id){
     case CopyReport:if(detail && page==Settings)copy(report());break;
     case DetailClose:closeDialog();break;
     case ClipAddress:copy(page==Rules && selectedTask<0?selected.address:remoteText(chosen));break;
-    case ClipPath:copy(page==Rules && selectedTask<0?selected.path:chosen.path);break;
+    case ClipPath:copy(page==Rules && selectedTask<0?selected.path:chosen.path());break;
     case Terminate:activate(Op::Terminate);break;
     case Pause:activate(Op::Pause);break;
     case Target:activate(Op::BlockTarget);break;

@@ -111,7 +111,7 @@ void reset() {
     fake = {};
     fake.row = {true, false, GetCurrentProcessId(), 5, 54321, 443,
         icm::processBirth(GetCurrentProcess()), L"192.0.2.3", original.address,
-        L"测试 app.exe", original.path};
+        {L"测试 app.exe", original.path}};
 }
 
 int dispatch(const wstring& args, bool english = false) {
@@ -126,8 +126,8 @@ int dispatch(const wstring& args, bool english = false) {
 int run(Op op) {
     Job job{};
     Connection input = fake.row;
-    input.path = L"C:\\Untrusted.exe";
-    input.name = L"Untrusted.exe";
+    input.image = {L"Untrusted.exe", L"C:\\Untrusted.exe"};
+    assert(fake.row.path() == original.path);
     assert(launchAction(nullptr, op, input, sampleGuid, job).empty());
     assert(job.process && job.op == op && job.connection == input);
     assert(fake.args.find(L".exe") == wstring::npos && fake.args.find(L"\\") == wstring::npos);

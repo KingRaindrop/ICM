@@ -158,7 +158,7 @@ icm::Connection owned(DWORD pid, const wstring& path, unsigned port, const Peer&
     auto rows = icm::scan(error);
     success(error);
     for (const auto& c : rows) {
-        if (c.pid == pid && c.path == path && c.tcp && !c.v6 && c.state == 5 && c.localPort == port &&
+        if (c.pid == pid && c.path() == path && c.tcp && !c.v6 && c.state == 5 && c.localPort == port &&
             c.remote == p.ip && c.remotePort == p.port && icm::isCurrent(c)) return c;
     }
     throw std::runtime_error("Exact test connection not found");
@@ -270,7 +270,7 @@ int helper(bool guard, const Peer& p, wchar_t** args) {
     require(ready && stop && WaitForMultipleObjects(2, waits, FALSE, 0) == WAIT_TIMEOUT &&
             icm::isCurrent(row), "Test parent no longer ready");
 
-    TestRule rule{{{}, row.path, row.remote, row.remotePort, IPPROTO_TCP, true}, {}};
+    TestRule rule{{{}, row.path(), row.remote, row.remotePort, IPPROTO_TCP, true}, {}};
     rule.create();
     Socket control;
     control.open(p);

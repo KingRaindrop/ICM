@@ -82,7 +82,7 @@ static bool patchTest(const std::vector<Connection>& sample,float scale,Page pag
     }
     auto changed=ui.source;
     changed[0].state=2;
-    changed[1].name=L"new name.exe";
+    changed[1].image={L"new name.exe",changed[1].path()};
     std::reverse(changed.begin(),changed.end());
     ui.updateSnapshot(std::move(changed),true);
     if(!verify())return false;
@@ -151,8 +151,7 @@ std::vector<Connection> sampleRows(unsigned phase,const wstring& exe){
         auto& c=rows[i];
         unsigned id=i%30;
         c.pid=1100+4*id;c.birth=100+id;
-        c.name=L"Demo "+to_wstring(id)+L".exe";
-        if(id%3==0)c.path=exe;
+        c.image={L"Demo "+to_wstring(id)+L".exe",id%3==0?exe:wstring{}};
         c.tcp=(i+phase)%5!=0;c.v6=(i+phase)%4==0;
         c.local=c.v6?L"2001:db8::1":L"192.0.2.1";
         c.localPort=54000+i;
@@ -306,7 +305,7 @@ int preview(){
         c.tcp=i<49;
         c.state=c.tcp?(i<34?5:2):0;
         c.pid=1136+248*(i%25);
-        c.name=names[i%10];c.path=L"C:\\Apps\\ICM Sample\\"+c.name;
+        c.image={names[i%10],wstring(L"C:\\Apps\\ICM Sample\\")+names[i%10]};
         c.birth=1;
         c.local=L"192.168.1.26";c.localPort=54320+i;
         if(c.state==5){

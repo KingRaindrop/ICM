@@ -112,8 +112,8 @@ wstring validateAction(Op op, const Connection& c, Rule& rule) {
         rule.port = c.remotePort;
         [[fallthrough]];
     case Op::BlockProgram:
-        if (c.path.empty()) return L"无法读取程序完整路径。";
-        rule.path = c.path;
+        if (c.path().empty()) return L"无法读取程序完整路径。";
+        rule.path = c.path();
         break;
     default:
         return invalid;
@@ -273,7 +273,7 @@ int manage(int argc, wchar_t** argv, bool english) {
     Rule rule;
     if (auto error = readConnection(argv + 3, c, op == Op::BlockProgram); !error.empty()) return fail(error);
     if (auto error = validateAction(op, c, rule); !error.empty()) return fail(error);
-    const wstring process = (c.path.empty() ? c.name : c.path) + L"  (PID " + to_wstring(c.pid) + L")";
+    const wstring process = (c.path().empty() ? c.name() : c.path()) + L"  (PID " + to_wstring(c.pid) + L")";
     if (op == Op::Terminate || op == Op::Pause) {
         const auto detail = process + L"\n本地　" + endpoint(c.local, c.localPort, c.v6)
             + L"\n远程　" + endpoint(c.remote, c.remotePort, c.v6);
@@ -293,7 +293,7 @@ int manage(int argc, wchar_t** argv, bool english) {
         // Short-lived sockets can rotate while the confirmation is displayed.
         // The program path and process identity must still match.
         Connection now;
-        if (!readConnection(argv + 3, now, true).empty() || now.path != rule.path)
+        if (!readConnection(argv + 3, now, true).empty() || now.path() != rule.path)
             return fail(stale);
     } else if (!isCurrent(c)) return fail(stale);
     return finish(addRule(rule));

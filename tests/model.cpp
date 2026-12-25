@@ -6,17 +6,35 @@ using namespace icm;
 
 int main() {
     Connection local{true, false, 40, 5, 57000, 8080, 100,
-        L"127.0.0.1", L"127.0.0.1", L"Browser.exe", L"C:\\Apps\\Browser.exe"};
+        L"127.0.0.1", L"127.0.0.1", {L"Browser.exe", L"C:\\Apps\\Browser.exe"}};
     Connection web{true, false, 40, 5, 57001, 443, 100,
-        L"192.0.2.2", L"203.0.113.3", L"Browser.exe", L"C:\\Apps\\Browser.exe"};
+        L"192.0.2.2", L"203.0.113.3", local.image};
     Connection udp{false, true, 40, 0, 1024, 0, 100,
-        L"::", L"", L"Browser.exe", L"C:\\Apps\\Browser.exe"};
+        L"::", L"", local.image};
     Connection listen{true, true, 314, 2, 6000, 0, 101,
-        L"::1", L"", L"agent.exe", L"C:\\程序\\agent.exe"};
+        L"::1", L"", {L"agent.exe", L"C:\\程序\\agent.exe"}};
     Connection loop6{true, true, 314, 5, 6000, 51389, 101,
-        L"::1", L"::1", L"agent.exe", L"C:\\程序\\agent.exe"};
+        L"::1", L"::1", listen.image};
     Connection exited{true, false, 0, 11, 57002, 443, 0,
-        L"192.0.2.2", L"203.0.113.3", L"无所属进程", L""};
+        L"192.0.2.2", L"203.0.113.3", {L"无所属进程", L""}};
+    // A selection must outlive the snapshot even if the PID is reused.
+    std::vector<Connection> refresh{web};
+    refresh[0].image = {web.name(), web.path()};
+    assert(refresh[0] == web);
+    const Connection saved = refresh[0];
+    refresh[0].image = {L"renamed.exe", saved.path()};
+    assert(refresh[0] != saved);
+    refresh[0].image = {saved.name(), L"C:\\Other\\Browser.exe"};
+    assert(refresh[0] != saved);
+    assert(project(refresh, {}, 0, -1, false, saved.pid, saved.path()).rows.empty());
+    refresh[0].image = saved.image;
+    ++refresh[0].birth;
+    assert(refresh[0] != saved);
+    refresh.clear();
+    assert(saved == web && saved.path() == L"C:\\Apps\\Browser.exe");
+    const Connection blank{};
+    assert(blank.path().empty() && blank.name().empty());
+    std::puts("PASS: image value equality, selection lifetime, path change and PID reuse");
     const std::vector<Connection> data{udp, listen, local, web, exited, loop6};
     assert(localText(listen) == L"[::1]:6000" && remoteText(listen) == L"—");
     assert(remoteText(web) == L"203.0.113.3:443" && remoteText(loop6) == L"[::1]:51389");
@@ -61,7 +79,7 @@ int main() {
     assert(project(data, L"无所属进程", 0, 0, false, 0, {}, ViewKind::Groups).groups.empty());
     assert(project(data, L"ignore", 0, -1, false, 0, L"C:\\APPS\\BROWSER.exe").rows.size() == 3);
     assert(project(data, L"", 0, -1, false, 0, L"C:\\Apps\\Browser").rows.empty());
-    page = project(data, L"", 0, -1, false, 0, listen.path, ViewKind::Groups);
+    page = project(data, L"", 0, -1, false, 0, listen.path(), ViewKind::Groups);
     assert(page.groups.size() == 1 && data[page.groups[0].first] == loop6);
     checkCounts(page);
 
@@ -94,10 +112,10 @@ int main() {
     // executable with the same basename or a process with a hidden image path.
     auto duplicate = web;
     duplicate.pid = 42;
-    duplicate.path = L"C:\\Other\\Browser.exe";
+    duplicate.image = {web.name(), L"C:\\Other\\Browser.exe"};
     auto unknown = web;
     unknown.pid = 43;
-    unknown.path.clear();
+    unknown.image = {web.name(), L""};
     const std::vector<Connection> instances{web, local, udp, other, duplicate, unknown};
     const std::wstring exact = L"c:\\APPS\\browser.EXE";
     page = project(instances, L"", 0, -1, false, 0, exact);

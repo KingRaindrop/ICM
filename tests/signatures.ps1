@@ -11,8 +11,12 @@ $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content -LiteralPath "$root\VERSION" -Raw).Trim()
 & "$root\scripts\verify.ps1" -Directory $Directory -SelfSigned -SignThumbprint $SignThumbprint
 
-function Assert-Rejected([string]$Name,[scriptblock]$Test) {
-    try { & $Test } catch { Write-Host "PASS  Rejected $Name"; return }
+function Assert-Rejected([string]$Name,[scriptblock]$Test,[string]$ExpectedError) {
+    try { & $Test } catch {
+        if ($ExpectedError -and $_.Exception.Message -cne $ExpectedError) { throw }
+        Write-Host "PASS  Rejected $Name"
+        return
+    }
     throw "Accepted $Name"
 }
 
@@ -38,4 +42,27 @@ foreach ($name in @('ICM.exe',"ICM-Setup-$version-x64.exe")) {
             }
         } finally { [IO.File]::Delete($temp) }
     }
+}
+
+# A matching outer checksum must not hide a missing guide. Modify only a private copy.
+$scratch = [IO.Directory]::CreateTempSubdirectory('ICM-').FullName
+$portable = "ICM-Portable-$version-x64.zip"
+$products = @('ICM.exe', "ICM-Setup-$version-x64.exe", $portable)
+try {
+    foreach ($name in $products) {
+        Copy-Item -LiteralPath (Join-Path $Directory $name) -Destination $scratch
+    }
+    $zip = [IO.Compression.ZipFile]::Open((Join-Path $scratch $portable), [IO.Compression.ZipArchiveMode]::Update)
+    try { $zip.GetEntry('Guide.html').Delete() } finally { $zip.Dispose() }
+    $sums = foreach ($name in $products) {
+        $digest = (Get-FileHash -LiteralPath (Join-Path $scratch $name) -Algorithm SHA256).Hash
+        "$digest  $name"
+    }
+    Set-Content -LiteralPath (Join-Path $scratch 'SHA256SUMS.txt') -Value $sums -Encoding ascii
+    Assert-Rejected 'portable ZIP without Guide.html despite matching checksums' {
+        & "$root\scripts\verify.ps1" -Directory $scratch -SelfSigned -SignThumbprint $SignThumbprint
+    } -ExpectedError 'Unexpected portable ZIP entry count'
+} finally {
+    foreach ($name in ($products + 'SHA256SUMS.txt')) { [IO.File]::Delete((Join-Path $scratch $name)) }
+    [IO.Directory]::Delete($scratch, $false)
 }

@@ -1,5 +1,14 @@
 # ICM 更新日志
 
+## 1.0.5 Beta
+
+[下载 Windows x64 版本](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.5) · [发行验证](docs/validation-1.0.5.md) · [安装与验签](docs/installer.md)
+
+- 同进程的多条连接共享名称和路径，减少前台刷新时重复分配字符串。进程创建时间和管理操作前的身份复核保持不变。
+- 默认连接列表排序复用每行的优先级。增加大列表性能基准，以及对排序、筛选和跨快照选择的回归测试。
+- 验证便携 ZIP 时要求程序和离线指南齐全。签名版升级测试增加旧安装器、主程序及卸载器的证书核验。
+- [1.0.5 前台性能对照](docs/performance-1.0.5.md) · [1.0.3 独立离屏程序的 12 小时观察](docs/stability-12h.md)
+
 ## 1.0.4 Beta
 
 [下载 Windows x64 版本](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.4) · [发行验证](docs/validation-1.0.4.md) · [安装与验签](docs/installer.md)

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 
 namespace {
 constexpr unsigned processes = 100;
@@ -20,6 +21,11 @@ template<class Row>
 std::vector<Row> snapshot(unsigned count) {
     std::vector<Row> rows;
     rows.reserve(count);
+    std::array<icm::ProcessImage, processes> images;
+    for (unsigned id = 0; id < processes; ++id) {
+        const auto name = L"Browser-" + std::to_wstring(id) + L".exe";
+        images[id] = {name, L"C:\\Program Files\\Sample Apps\\" + name};
+    }
     for (unsigned n = 0; n < count; ++n) {
         // Permute both test sizes without a random generator or a sorted input.
         unsigned i = (7919 * n + 7) % count;
@@ -28,8 +34,11 @@ std::vector<Row> snapshot(unsigned count) {
         auto& c = rows.emplace_back();
         c.pid = 2000 + id * 4;
         c.birth = 100000 + id;
-        c.name = L"Browser-" + std::to_wstring(id) + L".exe";
-        c.path = L"C:\\Program Files\\Sample Apps\\" + c.name;
+        if constexpr (requires { c.image; }) c.image = images[id];
+        else {
+            c.name = images[id].name();
+            c.path = images[id].path();
+        }
         c.tcp = kind < 8;
         c.v6 = i % 4 == 0;
         c.state = !c.tcp ? 0 : kind ? 5 : 2;
@@ -44,27 +53,48 @@ std::vector<Row> snapshot(unsigned count) {
 }
 
 auto fields(const auto& c) {
-    return std::tie(c.tcp, c.v6, c.pid, c.state, c.localPort, c.remotePort,
-                    c.birth, c.local, c.remote, c.name, c.path);
+    auto endpoints = std::tie(c.tcp, c.v6, c.pid, c.state, c.localPort, c.remotePort,
+                              c.birth, c.local, c.remote);
+    if constexpr (requires { c.image; })
+        return std::tuple_cat(endpoints, std::tie(c.name(), c.path()));
+    else
+        return std::tuple_cat(endpoints, std::tie(c.name, c.path));
 }
 
 auto counts(const auto& v) {
     return std::tie(v.established, v.udp, v.listen, v.processes);
 }
 
-void verify(const baseline::View& old, const icm::View& now,
+// 1.0.1 projected both pages and returned row copies. The indexed model in
+// 1.0.4 instead accepts ViewKind as its last argument and builds one page.
+template<class... Args>
+auto previous(baseline::View (*fn)(Args...), const std::vector<baseline::Connection>& rows, bool grouped) {
+    if constexpr (sizeof...(Args) == 8) {
+        using Kind = std::tuple_element_t<7, std::tuple<Args...>>;
+        return fn(rows, {}, 0, -1, false, 0, {}, grouped ? Kind::Groups : Kind::Rows);
+    } else {
+        return baseline::project(rows, L"", 0, -1, false);
+    }
+}
+
+void verify(const baseline::View& old, const std::vector<baseline::Connection>& before, const icm::View& now,
             const std::vector<icm::Connection>& source, bool grouped) {
-    if (counts(old) != counts(now) || old.rows.size() != source.size() ||
-        old.groups.size() != processes || now.rows.size() != (grouped ? 0 : source.size()) ||
+    constexpr bool indexed = std::is_same_v<decltype(old.rows)::value_type, std::size_t>;
+    const auto lookup = [&](const auto& item) -> const baseline::Connection& {
+        if constexpr (indexed) return before.at(item);
+        else return item;
+    };
+    if (counts(old) != counts(now) || old.rows.size() != (indexed && grouped ? 0 : source.size()) ||
+        old.groups.size() != (indexed && !grouped ? 0 : processes) || now.rows.size() != (grouped ? 0 : source.size()) ||
         now.groups.size() != (grouped ? processes : 0))
         throw std::runtime_error("View counts differ");
     for (std::size_t i = 0; i < now.rows.size(); ++i)
-        if (fields(old.rows[i]) != fields(source.at(now.rows[i])))
+        if (fields(lookup(old.rows[i])) != fields(source.at(now.rows[i])))
             throw std::runtime_error("Sorted rows differ");
     for (std::size_t i = 0; i < now.groups.size(); ++i) {
         const auto& a = old.groups[i];
         const auto& b = now.groups[i];
-        if (fields(a.first) != fields(source.at(b.first)) ||
+        if (fields(lookup(a.first)) != fields(source.at(b.first)) ||
             std::tie(a.tcp, a.udp, a.established, a.total) != std::tie(b.tcp, b.udp, b.established, b.total))
             throw std::runtime_error("Process groups differ");
     }
@@ -83,12 +113,11 @@ double elapsed(const auto& project) {
 void measure(unsigned count) {
     const auto before = snapshot<baseline::Connection>(count);
     const auto after = snapshot<icm::Connection>(count);
-    // The baseline always builds both lists, irrespective of the active page.
-    const auto old = [&] { return baseline::project(before, L"", 0, -1, false); };
     for (bool grouped : {false, true}) {
+        const auto old = [&] { return previous(&baseline::project, before, grouped); };
         const auto kind = grouped ? icm::ViewKind::Groups : icm::ViewKind::Rows;
         const auto current = [&] { return icm::project(after, L"", 0, -1, false, 0, {}, kind); };
-        verify(old(), current(), after, grouped);
+        verify(old(), before, current(), after, grouped);
         std::array<double, samples> a{}, b{};
         for (unsigned i = 0; i < warmups + samples; ++i) {
             double x, y;

@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$Current,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{40}\z')][string]$SignThumbprint,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$OlderSha256,
-    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$CurrentSha256
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$CurrentSha256,
+    [switch]$RequireSignedOlder
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -103,9 +104,11 @@ function Assert-RemovalRecord {
 function Assert-InstalledRelease([string]$Number, [switch]$WithPrefs) {
     Assert-RemovalRecord
     $digest = Get-ReleaseHash $exe
-    if ($Number -eq $newVersion) {
+    if ($Number -eq $newVersion -or $RequireSignedOlder) {
         Assert-ReleaseSigner $exe
         Assert-ReleaseSigner $remover
+    }
+    if ($Number -eq $newVersion) {
         Assert-ReleaseTest ($digest -eq $appDigest) 'Installed binary differs from signed build'
     }
     $state.RemovalDigest = Get-ReleaseHash $remover
@@ -170,6 +173,7 @@ function Test-ReleaseInstall([string]$App) {
             $flags = '/DIR="{0}" /TASKS=desktopicon,startmenu,contextmenu /COMPONENTS=core,guide' -f $app
             Invoke-ReleaseStep '01-older' $Older $OlderSha256 $flags
             Assert-InstalledRelease $oldVersion
+            if ($RequireSignedOlder) { Write-Host "PASS  $oldVersion installer, app and uninstaller match the pinned signer" }
             [void](New-Item -Path $prefs)
             [void](New-ItemProperty -LiteralPath $prefs -Name $token -Value $token -PropertyType String)
             foreach ($name in $settings.Keys) {
@@ -228,6 +232,7 @@ Assert-ReleaseTest (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]
 $oldVersion = Get-ReleaseVersion $Older $OlderSha256
 $newVersion = Get-ReleaseVersion $Current $CurrentSha256
 Assert-ReleaseTest ([version]$oldVersion -lt [version]$newVersion) 'Expected increasing versions'
+if ($RequireSignedOlder) { Assert-ReleaseSigner $Older }
 Assert-ReleaseSigner $Current
 $project = Split-Path $PSScriptRoot -Parent
 $built = Join-Path $project 'build\installed\ICM.exe'

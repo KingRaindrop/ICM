@@ -15,7 +15,7 @@ namespace {
 
 struct ProcessInfo {
     unsigned long long birth{};
-    std::wstring name, path;
+    ProcessImage image;
     unsigned long long seen{}, pathTime{};
 };
 
@@ -33,29 +33,33 @@ unsigned long long creationTime(HANDLE process) {
 
 void describe(ProcessInfo& info, unsigned pid, ULONGLONG now) {
     if (pid == 0 || pid == 4) {
-        info.name = pid ? L"System" : L"无所属进程";
+        static const ProcessImage system{L"System", {}}, unowned{L"无所属进程", {}};
+        info.image = pid ? system : unowned;
         return;
     }
     auto handle = openProcess(pid);
     const auto birth = creationTime(handle.get());
     // A PID alone can identify a different process on the next refresh.
     // Never keep a previous name/path after a failed identity check.
-    if (birth && birth == info.birth && !info.path.empty() && now - info.pathTime < 30000)
+    if (birth && birth == info.birth && !info.image.path().empty() && now - info.pathTime < 30000)
         return;
-    info = {birth, L"未知进程", {}};
+    static const ProcessImage unknown{L"未知进程", {}};
+    info = {birth, unknown};
     if (!handle) return;
+    std::wstring fullPath;
     wchar_t path[MAX_PATH];
     DWORD size = MAX_PATH;
     if (QueryFullProcessImageNameW(handle.get(), 0, path, &size)) {
-        info.path.assign(path, size);
+        fullPath.assign(path, size);
     } else {
         if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return;
         size = 32768;
         std::wstring longPath(size, L'\0');
         if (!QueryFullProcessImageNameW(handle.get(), 0, longPath.data(), &size)) return;
-        info.path.assign(longPath.data(), size);
+        fullPath.assign(longPath.data(), size);
     }
-    info.name = info.path.substr(info.path.find_last_of(L'\\') + 1);
+    auto name = fullPath.substr(fullPath.find_last_of(L'\\') + 1);
+    info.image = {std::move(name), std::move(fullPath)};
     info.pathTime = now;
 }
 
@@ -157,8 +161,7 @@ std::vector<Connection> snapshot(std::wstring& error, ScanBuffers& buffers) {
             info.seen = generation;
         }
         c.birth = info.birth;
-        c.name = info.name;
-        c.path = info.path;
+        c.image = info.image;
         result.push_back(std::move(c));
         return true;
     };
@@ -188,7 +191,7 @@ std::vector<Connection> scanForDisplay(std::wstring& error) {
     auto rows = snapshot(error, buffers);
     std::erase_if(buffers.processes, [&](const auto& entry) {
         const auto& info = entry.second;
-        return info.seen != buffers.generation || !info.birth || info.path.empty();
+        return info.seen != buffers.generation || !info.birth || info.image.path().empty();
     });
     // Leave room for a few more rows but discard large, transient spikes.
     buffers.reserveRows = std::clamp<size_t>(rows.size() + rows.size()/8, 64, 16384);

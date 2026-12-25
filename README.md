@@ -1,7 +1,7 @@
 # ICM 网络连接管理器
 本项目仍处于测试阶段
 
-[下载 1.0.4 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.4) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.4.md) · [安装与验签](docs/installer.md)
+[下载 1.0.5 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.5) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.5.md) · [安装与验签](docs/installer.md)
 
 ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP 本地端点，终止单条 IPv4 TCP 连接，或对指定目标设置临时阻断和防火墙规则。要求 Windows 10 1709 或更高版本。安装和日常查看使用当前账户权限，管理网络连接和系统规则时按需请求管理员授权。
 
@@ -11,14 +11,14 @@ ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP �
 
 ## 安装版与便携版
 
-从 [GitHub Releases](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.4) 的 Assets 下载所需版本。1.0.4 Beta 使用 **ICM Software 自签名证书**。Windows 默认不信任该证书，SmartScreen 仍可能提示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
+从 [GitHub Releases](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.5) 的 Assets 下载所需版本。1.0.5 Beta 沿用 1.0.4 的 **ICM Software 自签名证书**。Windows 默认不信任该证书，SmartScreen 仍可能提示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
 
-- **安装版**　双击 `ICM-Setup-1.0.4-x64.exe`。默认路径为 `%LOCALAPPDATA%\Programs\ICM`。首次安装请选择空的本地目录。默认创建开始菜单快捷方式并安装离线指南，也可勾选桌面快捷方式和 EXE 文件右键菜单。安装器跟随 Windows 界面语言，也可指定 `/LANG=zh` 或 `/LANG=en`。
-- **便携版**　将 `ICM-Portable-1.0.4-x64.zip` 解压到可写目录，运行其中的 `ICM.exe`。删除便携版前先从托盘退出。需要保留偏好时，请备份同目录的 `ICM.settings.ini`。
+- **安装版**　双击 `ICM-Setup-1.0.5-x64.exe`。默认路径为 `%LOCALAPPDATA%\Programs\ICM`。首次安装请选择空的本地目录。默认创建开始菜单快捷方式并安装离线指南，也可勾选桌面快捷方式和 EXE 文件右键菜单。安装器跟随 Windows 界面语言，也可指定 `/LANG=zh` 或 `/LANG=en`。
+- **便携版**　将 `ICM-Portable-1.0.5-x64.zip` 解压到可写目录，运行其中的 `ICM.exe`。更新或删除便携版前先从托盘退出。需要保留偏好时，请备份同目录的 `ICM.settings.ini`。
 - 右键菜单中的「在 ICM 中查看网络连接」按文件路径筛选进程。不会运行选中的 EXE。在 Windows 11 中该命令可能位于「显示更多选项」。
 - 升级、修复或卸载之前先从托盘退出安装版。新版沿用原目录和选择，同版本进入修复，低版本拒绝覆盖。可从 Windows 设置的「应用」列表卸载。交互卸载可选择逐条查看并解除 ICM 规则。默认与静默卸载保留持久规则。
 
-[中文界面](docs/installer-zh.png) · [English](docs/installer-en.png) · [安装进度](docs/installer-progress.png) · [打包与实测说明](docs/installer.md)
+1.0.4 安装向导演示截图 · [中文界面](docs/installer-zh.png) · [English](docs/installer-en.png) · [安装进度](docs/installer-progress.png) · [打包与实测说明](docs/installer.md)
 
 ## 快速使用
 
@@ -58,7 +58,14 @@ UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不�
 - 连接和进程视图默认每 2 秒读取一次本机网络表，可在设置中改为 1、2、5、10 秒。收起后停止轮询，常规情况下释放整个界面进程，下一次打开会重新采集。搜索、翻页和临时筛选随窗口释放而重置。
 - 有待确认的操作或临时阻断时，保留必要进程等待事件。临时过滤使用 Windows 筛选平台的动态会话，最长 60 秒，可提前解除。退出 ICM 会释放临时过滤，不能代替删除持久规则。
 - 程序不上传、持久记录连接列表或抓取网络内容。安装版把个性化设置保存在当前账户的 `HKCU\Software\ICM\Preferences`，便携版写入程序同目录的 `ICM.settings.ini`。默认不注册开机启动。
-- [查看 1.0.1 与 1.0.2 的资源对比和实测方法](docs/performance.md)，包括空闲托盘、实时连接窗口和大列表构建耗时。
+
+## 性能与稳定性
+
+1.0.5 让同一进程的多条连接共享名称和完整路径，减少刷新时的重复分配。默认排序会先计算每条连接的优先级。管理操作仍会重新核验进程身份和目标连接。
+
+- [1.0.4 与 1.0.5 前台性能对照](docs/performance-1.0.5.md)分别列出大列表基准和真实系统采样，便于区分列表处理耗时与整机 CPU 占用。
+- [1.0.3 离屏渲染 12 小时观察](docs/stability-12h.md)使用模拟连接，记录画面一致性、内存和句柄变化。[1.0.4 发行验证](docs/validation-1.0.4.md)记录了此前版本的签名和安装测试。
+- [1.0.1 与 1.0.2 资源对比](docs/performance.md)包括空闲托盘、实时连接窗口和大列表构建耗时。
 
 ## 开发与验证
 
@@ -72,10 +79,12 @@ UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不�
 | `.\release.cmd -Test` | 在当前用户环境实际创建随机标识的测试注册表项、快捷方式、右键命令，验证升级和卸载。 |
 | `.\build.cmd` | 仅在项目内生成开发用便携版 `dist\ICM.exe`。重新编译前先从托盘退出运行中的旧版。 |
 | `.\tests\run.cmd` | 执行 TCP/UDP 回环、进程分组与筛选、模拟提权操作、模拟双向过滤和防火墙内存草稿测试。无权读取规则时标记 SKIP。 |
+| `.\tests\snapshot-bench.cmd ..\ICM-1.0.4\src` | 与相邻目录中的 1.0.4 源码对比快照、排序、筛选和内存分配。 |
+| `.\tests\view-bench.cmd ..\ICM-1.0.4\src` | 对比连接列表与进程分组的顺序、计数及构建耗时。 |
 | `.\build.cmd preview` | 构建独立的离屏预览测试程序。 |
 | `.\build\preview.exe --preview` | 通过示例数据生成预览，检查 32 种主题组合的渲染、色块命中、文字对比度和图标转换。另在五档 DPI 下对比局部刷新和完整重绘。 |
 | `.\tests\performance.ps1 -Seconds 30 -WarmupSeconds 4 -Output .\build\performance.json` | 用无配置的便携版按秒采样托盘与前台，保存结果并正常退出。 |
-| `.\build\preview.exe --soak 60` | 运行 60 秒离屏压力测试。参数 86400 为 24 小时有效运行时间，日志位于预览程序旁的 soak 子目录。 |
+| `.\build\preview.exe --soak 60` | 运行 60 秒离屏压力测试。将参数改为 43200 可测试 12 小时，休眠时间不计入。日志位于预览程序旁的 soak 子目录。 |
 | `.\tests\soak-report.ps1 -Path <metrics.csv 路径>` | 检查时长、绘制与点击区域比对、主题和 DPI 覆盖，并汇总句柄与内存。 |
 | `.\tests\tray.ps1 -Seconds 20` | 在没有运行中实例时测量空闲托盘进程，测试后自行退出。 |
 | `.\dist\ICM.exe --tray` | 仅启动托盘。 |
