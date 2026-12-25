@@ -1,59 +1,146 @@
-# ICM 网络连接管理器
+<p align="center">
+  <img src="docs/icm.svg" width="76" height="76" alt="">
+</p>
 
-[**下载**](https://github.com/KingRaindrop/ICM/releases/latest) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.10.md) · [安装与验签](docs/installer.md)
+<h1 align="center">ICM 网络连接管理器</h1>
 
-ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP 本地端点，终止单条 IPv4 TCP 连接，或对指定目标设置临时阻断和防火墙规则。要求 Windows 10 1709 或更高版本。安装和日常查看使用当前账户权限，管理网络连接和系统规则时按需请求管理员授权。
+<p align="center">
+  <strong>Internet Connection Manager</strong> &nbsp;·&nbsp; Windows&nbsp;x64
+</p>
 
-![ICM 实时连接列表，使用模拟数据](docs/connections.png)
+<p align="center">
+  查端口、找进程，按程序或目标管理出站连接。<br>
+  Trace a port to its process, inspect connections and control outbound access.
+</p>
 
-应用主界面截图来自 1.0.3 Beta，连接和进程使用演示数据。[浅色主题](docs/theme-light.png) · [深色主题](docs/theme-dark.png) · [关于与反馈](docs/about.png)
+<p align="center">
+  <a href="https://github.com/KingRaindrop/ICM/releases/latest"><strong>下载 · Download</strong></a> &nbsp;·&nbsp;
+  <a href="#功能展示">功能展示</a> &nbsp;·&nbsp;
+  <a href="#english">English</a>
+</p>
 
-## 安装与更新
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/compact.png">
+  <img src="docs/screenshots/connections.png" width="100%" alt="ICM 实时连接列表，按进程显示 PID、协议、本地与远程地址和状态 / Live connections with process IDs, addresses and status">
+</picture>
 
-ICM 1.0.10 是首个正式版。升级前请先从系统托盘退出 ICM。安装、更新和卸载步骤见[使用说明](docs/installer.md)。
+<p align="center">
+  <sub>ICM 1.0.10 · 所有截图均为模拟数据 / Sample data</sub>
+</p>
 
-本版使用 **ICM Software 自签名证书**。Windows 可能显示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
+## 功能展示
+
+ICM 是一款 Windows 原生桌面工具。它从本机网络表读取 **TCP 连接**和 **UDP 本地端点**。用进程名、PID、IP 或端口搜索，再从一条记录查看对应的程序路径。日常查看使用普通账户权限，执行管理操作时按需请求管理员授权。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/processes.png"><img src="docs/screenshots/processes.png" width="100%" alt="应用进程列表中同名程序的不同 PID / Processes and endpoint counts"></a>
+      <br><strong>进程 · Processes</strong><br>
+      按 PID 查看 TCP 连接和 UDP 端点，区分同名程序的不同实例。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/detail.png"><img src="docs/screenshots/detail.png" width="100%" alt="连接详情中的程序路径、远端地址和操作范围 / Connection details and controls"></a>
+      <br><strong>详情 · Details</strong><br>
+      核对程序路径和远端地址，再选择终止连接、临时阻断或创建持久规则。
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <a href="docs/screenshots/about.png"><img src="docs/screenshots/about.png" width="100%" alt="关于与反馈窗口中的异常次数和复制按钮 / Diagnostics and manual feedback"></a>
+      <br><strong>诊断 · Diagnostics</strong><br>
+      查看读取、绘图与管理失败次数。反馈模板由你手动复制和分享。
+    </td>
+    <td valign="top">
+      <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="100%" alt="深色模式下的 16 种主题色和刷新间隔 / Dark mode, accent colors and refresh intervals"></a>
+      <br><strong>外观 · Appearance</strong><br>
+      浅色和深色模式各有 16 种主题色。可每 1、2、5 或 10 秒刷新一次。
+    </td>
+  </tr>
+</table>
 
 ## 快速使用
 
-1. 在「实时连接」按进程名、PID、IP 或端口搜索，点击表头可切换升序、降序和默认排序。点击或右击一条记录打开详情。列表顶部的「暂停刷新」仅冻结显示，不阻断通信。
-2. 在「应用进程」选择一个 PID，可查看该进程的连接。若选择禁止程序联网，规则会覆盖同一路径下的所有实例。
-3. 在「拦截规则」可提前结束临时阻断和解除 ICM 创建的持久规则。若普通账户无法读取防火墙规则，请使用此页的「以管理员身份查看规则」。管理员窗口可以逐条查看并解除。
-4. 在「设置 → 外观」选择浅色或深色，再点击 16 个色块之一。颜色立即生效，当前账户会记住主题色、明暗模式及刷新间隔。颜色不改变告警和操作含义。
-5. 最小化或关闭窗口会收起到托盘。点击托盘图标或重新打开 EXE 可返回。右击托盘图标选择「退出」或在设置里选择「退出 ICM」可彻底退出。
-6. 在「设置 → 关于与反馈」查看本次窗口读取、绘图和管理失败的次数。手动复制模板后可补充复现步骤，自行决定如何分享，不会自动发送。
+**哪个浏览器进程连到了远程端口 993？**
 
-键盘支持 Ctrl + F 搜索、F5 刷新、上下方向键选择、Enter 查看详情、Esc 返回、Page Up 和 Page Down 翻页。
+1. 在「实时连接」按 <kbd>Ctrl</kbd> + <kbd>F</kbd>，输入 `993`。检查「远程地址」一列，区分本地端口和远程端口。
+2. 点击一条记录查看详情。图中的 `browser.exe` 有多个实例，其中连接 `203.0.113.23:993` 属于 PID `1136`。
+3. 切到「应用进程」，选择同一 PID，点击「查看该进程连接」。需要仔细查看时可暂停刷新，网络通信仍会继续。
 
-### 查看某个软件的连接
+<details>
+<summary><strong>如何查看同一个软件的多个实例？</strong></summary>
 
-- **单个进程**。进入「应用进程」，选择对应 PID，点击「查看该进程连接」。
-- **同一个 EXE 的多个进程**。安装时勾选右键菜单后，在资源管理器中右击程序的 EXE，选「在 ICM 中查看网络连接」。列表会精确匹配完整路径，包含同一路径的多个 PID，排除其他目录的同名文件。选中的程序不会被启动。
-- **包含多个 EXE 的软件**。可以在「实时连接」里搜索专用安装目录，逐项核对各进程。该搜索是文本匹配，可能漏掉安装目录外的辅助程序或混入同目录的其他软件。当前版本没有自动合并进程树或拆分共享服务的功能。
+- **同一个 EXE**　安装时勾选右键菜单后，右击程序文件并选择「在 ICM 中查看网络连接」。ICM 按完整路径精确匹配多个 PID，排除其他目录的同名程序。选中的 EXE 不会被启动。
+- **多个 EXE**　在「实时连接」搜索软件的专用目录。文本匹配可能漏掉目录外的辅助程序，也可能匹配同一目录下的其他软件。ICM 不自动合并进程树或拆分共享服务。
+- **采样范围**　列表只显示本次采样时系统可见的记录。无权读取路径的进程无法通过路径归类。两次采样之间的短暂连接可能不会显示。
 
-列表显示本次刷新时系统可见的 TCP 记录和 UDP 本地端点。无权读取路径的进程无法通过路径归类，两次采样之间短暂出现的会话可能看不到。
+</details>
+
+<details>
+<summary><strong>键盘操作与托盘</strong></summary>
+
+| 快捷键 | 操作 |
+| --- | --- |
+| <kbd>Ctrl</kbd> + <kbd>F</kbd> / <kbd>F5</kbd> | 搜索 / 手动刷新 |
+| <kbd>↑</kbd> <kbd>↓</kbd> / <kbd>Enter</kbd> | 选择记录 / 打开详情 |
+| <kbd>Page Up</kbd> / <kbd>Page Down</kbd> | 上一页 / 下一页 |
+| <kbd>Esc</kbd> | 关闭详情或清空搜索 |
+
+点击表头可切换升序、降序和默认排序。最小化或关闭窗口会收起到托盘，点击托盘图标或再次打开程序即可返回。右击托盘图标选择「退出」，或在设置里选择「退出 ICM」，可彻底退出。
+
+</details>
 
 ## 选择合适的操作
 
-| 操作 | 作用范围 | 需要注意 |
+| 操作 | 作用范围 | 持续时间与影响 |
 | --- | --- | --- |
-| 终止连接 | 一条已建立、可核验进程身份的 IPv4 TCP 连接 | 正在传输的数据可能丢失，程序仍可重连。 |
-| 临时阻断 60 秒 | 选中的非回环 TCP 地址和端口对，双向阻断 | 仅适用于支持的 IPv4 和 IPv6 地址。恢复放行无法保证原会话仍然存活。相同地址和端口被复用时也可能命中。 |
-| 禁止该程序连接此 IP 和端口 | 对应程序路径发往指定 IP 和远程 TCP 端口的出站连接 | 程序重连时即使本地端口变化也适用。 |
-| 全局禁止该 IP | 本机所有程序发往该远程 IP 的出站流量 | 同一 IP 上的其他服务也可能受到影响。 |
-| 禁止程序联网 | 同一路径的程序发往所有远程地址的出站流量 | 共享宿主进程内的其他服务可能一同受影响。 |
+| 终止连接 | 一条已建立且可核验进程身份的 IPv4 TCP 连接 | 仅本次连接。传输中的数据可能丢失，程序可以重连。 |
+| 临时阻断 | 支持的非回环 IPv4 / IPv6 TCP 连接，按两端地址和端口双向阻断 | 最长 60 秒，可提前解除。相同端点再次使用时也可能命中，解除后原会话可能已超时。 |
+| 禁止该程序连接此 IP 和端口 | 指定程序路径发往该 IP 和远程 TCP 端口的出站连接 | 持久生效，重连时更换本地端口仍受限制。 |
+| 全局禁止该 IP | 本机所有程序发往该 IP 的出站流量 | 持久生效，共用该 IP 的其他服务也可能受影响。 |
+| 禁止程序联网 | 同一程序路径下所有实例的出站流量 | 持久生效，共享宿主进程内的其他服务也可能受影响。 |
 
-持久规则写入 Windows 防火墙，重启电脑或退出 ICM 后保留，直到手动解除。创建规则时不额外执行终止连接。实际拦截效果受 Windows 防火墙开关、组策略和网络环境影响。请在管理员确认框中核对程序路径和目标范围。如不再需要这些规则，可在 ICM 中或安装版交互卸载时逐条解除。也可在 Windows 高级安全防火墙的出站规则中按 ICM 分组及规则编号核对。
+ICM 会将持久规则写入 Windows 防火墙。**退出 ICM 或重启电脑后，规则仍然有效。**创建规则时不会额外执行终止连接。实际效果取决于防火墙开关、组策略和网络环境。
 
-UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不提供单连接强制终止。进程无法核验、目标已变化时，部分操作会禁用或取消。
+在「拦截规则」中可结束临时阻断或逐条解除 ICM 创建的持久规则。若权限不足，选择「以管理员身份查看规则」。操作前请核对程序路径和目标范围。UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 ## 后台与隐私
 
-- 连接和进程视图默认每 2 秒读取一次本机网络表，可在设置中改为 1、2、5、10 秒。收起后停止轮询，常规情况下释放整个界面进程，下一次打开会重新采集。搜索、翻页和临时筛选随窗口释放而重置。
-- 有待确认的操作或临时阻断时，保留必要进程等待事件。临时过滤使用 Windows 筛选平台的动态会话，最长 60 秒，可提前解除。退出 ICM 会释放临时过滤，不能代替删除持久规则。
-- 程序不上传、持久记录连接列表或抓取网络内容。安装版把个性化设置保存在当前账户的 `HKCU\Software\ICM\Preferences`，便携版写入程序同目录的 `ICM.settings.ini`。默认不注册开机启动。
+- **连接数据留在本机。** ICM 不上传连接列表，不将列表保存为历史记录，也不抓取通信内容。
+- **收起后停止轮询。** 默认每 2 秒刷新一次可见列表。收起后通常会释放界面进程，重新打开时再次采集，搜索、翻页和临时筛选也会重置。仍有待确认的操作或临时阻断时，所需进程会保留。彻底退出 ICM 会解除临时阻断。
+- **偏好按当前账户保存。** 安装版使用 `HKCU\Software\ICM\Preferences`，便携版写入同目录的 `ICM.settings.ini`。默认不注册开机启动。
+
+## 安装与更新
+
+支持 Windows 10 1709 及以上的 x64 系统，无需另装运行库。升级前请先从系统托盘退出 ICM。主界面为简体中文，安装向导和离线指南支持简体中文与英文。
+
+本版使用 **ICM Software 自签名证书**，Windows 可能显示警告或阻止运行。请先[核对摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
+
+[安装、升级与卸载](docs/installer.md) · [更新日志](CHANGELOG.md) · [1.0.10 发行验证与 SHA-256](docs/validation-1.0.10.md)
+
+## English
+
+**ICM (Internet Connection Manager)** is a native Windows app for inspecting TCP connections and local UDP endpoints. Search by process name, PID, IP address or port, then open a row to see the executable path and connection details.
+
+**Try the example above.** Press <kbd>Ctrl</kbd> + <kbd>F</kbd> and search for `993`. In the sample data, PID `1136` owns the connection to `203.0.113.23:993`. Open **应用进程** (Processes) and select that PID to see its other connections. Pausing the list keeps network traffic flowing.
+
+| Task | What ICM does |
+| --- | --- |
+| Inspect connections by app | Compare endpoint counts by PID. The optional Explorer command finds running instances by exact EXE path without launching the file. |
+| Close one connection | Ends an established IPv4 TCP connection after checking the process identity. The app can reconnect. |
+| Block temporarily | Blocks both directions for a supported non-loopback IPv4 or IPv6 TCP endpoint pair for up to 60 seconds. End the block early under **拦截规则** (Rules). |
+| Set an outbound rule | Restrict an executable, a remote IP, or an executable and a specific remote IP and TCP port. Windows Firewall keeps these rules until you remove them. |
+
+**Privacy** — ICM reads local network tables. It does not capture packet contents, upload the connection list or keep a connection history. Polling stops when the window is hidden in the tray.
+
+**Requirements** — Windows 10 version 1709 or later, x64. The app interface is in Simplified Chinese. The installer and offline guide also support English. Viewing connections works as a standard user. Management actions request elevation when needed.
+
+**Before installing** — Exit ICM from the tray before upgrading. Windows may warn about the self-signed ICM Software certificate. Check the [SHA-256 hashes](docs/validation-1.0.10.md) and [signer fingerprint](docs/installer.md#校验下载文件). Do not add the certificate to your trusted roots.
 
 ## 性能与稳定性
+
+<details>
+<summary><strong>查看版本对照与长期运行记录</strong></summary>
 
 1.0.10 在一次搜索中复用重复长路径的匹配结果。读取不同网络表时会重新核对进程身份，避免将旧连接归到复用同一 PID 的新进程。管理操作仍会复核目标连接。
 
@@ -62,9 +149,14 @@ UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不�
 - [1.0.3 离屏渲染 12 小时观察](docs/stability-12h.md)使用模拟连接，记录画面一致性、内存和句柄变化。[1.0.4 发行验证](docs/validation-1.0.4.md)记录了此前版本的签名和安装测试。
 - [1.0.1 与 1.0.2 资源对比](docs/performance.md)包括空闲托盘、实时连接窗口和大列表构建耗时。
 
+</details>
+
 ## 开发与验证
 
-需要 Visual Studio 2022 Build Tools 的 MSVC x64 工具链及 Windows SDK。使用 C++20、Win32、Direct2D 和 DirectWrite，静态链接 C++ 运行库。资源图标已包含。打包另需 Inno Setup 7 x64。自签名构建与验签请使用 PowerShell 7.4 或更高版本，详见[开发者构建](docs/installer.md#开发者构建)。日常运行无需安装额外运行库。
+需要 Visual Studio 2022 Build Tools 的 MSVC x64 工具链及 Windows SDK。使用 `C++20`、Win32、Direct2D 和 DirectWrite，静态链接 `C++` 运行库。资源图标已包含。打包另需 Inno Setup 7 x64。自签名构建与验签请使用 PowerShell 7.4 或更高版本，详见[开发者构建](docs/installer.md#开发者构建)。日常运行无需安装额外运行库。
+
+<details>
+<summary><strong>构建、打包和测试命令</strong></summary>
 
 | 命令 | 用途 |
 | --- | --- |
@@ -87,3 +179,5 @@ UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不�
 | `.\dist\ICM.exe --exit` | 正常退出当前会话的 ICM。 |
 
 普通回归使用模拟规则与回环连接。[1.0.3 的五项独立网络验证](docs/validation-1.0.3.md)使用自建连接、Ubuntu 回显端和一条临时创建的专用出站规则。完整复测条件见[受控网络测试说明](tests/live-network.md)。
+
+</details>
