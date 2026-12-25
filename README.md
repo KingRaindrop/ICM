@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  查端口、找进程，按程序或目标管理出站连接。<br>
-  Trace a port to its process, inspect connections and control outbound access.
+  从端口找到联网进程，查看连接去向，按需断开或阻止重连。<br>
+  Trace a port to a process, inspect its connections, and control outbound access.
 </p>
 
 <p align="center">
@@ -30,31 +30,31 @@
 
 ## 功能展示
 
-ICM 是一款 Windows 原生桌面工具。它从本机网络表读取 **TCP 连接**和 **UDP 本地端点**。用进程名、PID、IP 或端口搜索，再从一条记录查看对应的程序路径。日常查看使用普通账户权限，执行管理操作时按需请求管理员授权。
+ICM 从 Windows 网络表读取 **TCP 连接和 UDP 本地端点**。输入进程名、PID、IP 或端口，就能查到对应的记录。日常查看使用普通账户权限，管理连接和防火墙规则时按需请求管理员授权。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/processes.png"><img src="docs/screenshots/processes.png" width="100%" alt="应用进程列表中同名程序的不同 PID / Processes and endpoint counts"></a>
-      <br><strong>进程 · Processes</strong><br>
-      按 PID 查看 TCP 连接和 UDP 端点，区分同名程序的不同实例。
+      <a href="docs/screenshots/processes.png"><img src="docs/screenshots/processes.png" width="100%" alt="同名程序的不同 PID 和连接数量 / Processes and endpoint counts"></a>
+      <br><strong>定位进程 · Processes</strong><br>
+      比较各个 PID 的 TCP 连接和 UDP 端点数量，区分同名程序的不同实例。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/detail.png"><img src="docs/screenshots/detail.png" width="100%" alt="连接详情中的程序路径、远端地址和操作范围 / Connection details and controls"></a>
-      <br><strong>详情 · Details</strong><br>
-      核对程序路径和远端地址，再选择终止连接、临时阻断或创建持久规则。
+      <a href="docs/screenshots/by-process.png"><img src="docs/screenshots/by-process.png" width="100%" alt="只显示 PID 1136 的两条 TCP 连接和四个 UDP 端点 / Connections for PID 1136"></a>
+      <br><strong>筛选连接 · Filter by PID</strong><br>
+      只看选中进程的连接，核对它使用的本地端口和 TCP 远程地址。
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <a href="docs/screenshots/about.png"><img src="docs/screenshots/about.png" width="100%" alt="关于与反馈窗口中的异常次数和复制按钮 / Diagnostics and manual feedback"></a>
-      <br><strong>诊断 · Diagnostics</strong><br>
-      查看读取、绘图与管理失败次数。反馈模板由你手动复制和分享。
+      <a href="docs/screenshots/detail.png"><img src="docs/screenshots/detail.png" width="100%" alt="核对程序路径和远程地址，选择连接操作 / Connection details and controls"></a>
+      <br><strong>控制连接 · Controls</strong><br>
+      核对程序路径和目标，选择终止当前连接、临时阻断 60 秒或设置持久规则。
     </td>
     <td valign="top">
-      <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="100%" alt="深色模式下的 16 种主题色和刷新间隔 / Dark mode, accent colors and refresh intervals"></a>
-      <br><strong>外观 · Appearance</strong><br>
-      浅色和深色模式各有 16 种主题色。可每 1、2、5 或 10 秒刷新一次。
+      <a href="docs/screenshots/outbound-rules.png"><img src="docs/screenshots/outbound-rules.png" width="100%" alt="临时阻断倒计时和持久出站规则的范围与状态 / Temporary blocks and outbound firewall rules"></a>
+      <br><strong>管理拦截 · Rules</strong><br>
+      查看阻断倒计时，提前恢复通信，或按程序、远程地址和端口核对持久规则。
     </td>
   </tr>
 </table>
@@ -63,9 +63,14 @@ ICM 是一款 Windows 原生桌面工具。它从本机网络表读取 **TCP 连
 
 **哪个浏览器进程连到了远程端口 993？**
 
-1. 在「实时连接」按 <kbd>Ctrl</kbd> + <kbd>F</kbd>，输入 `993`。检查「远程地址」一列，区分本地端口和远程端口。
-2. 点击一条记录查看详情。图中的 `browser.exe` 有多个实例，其中连接 `203.0.113.23:993` 属于 PID `1136`。
-3. 切到「应用进程」，选择同一 PID，点击「查看该进程连接」。需要仔细查看时可暂停刷新，网络通信仍会继续。
+1. 在「实时连接」按 <kbd>Ctrl</kbd> + <kbd>F</kbd>，输入 `993`，在「远程地址」列确认端口。
+2. 点击记录查看程序路径和 PID。示例中，`browser.exe` 有多个实例，连接到 `203.0.113.23:993` 的是 PID `1136`。
+3. 在「应用进程」选择 PID `1136`，点击「查看该进程连接」。筛选后可以看到这个实例的 2 条 TCP 连接和 4 个 UDP 本地端点。
+
+**只想暂停列表，还是要临时阻断通信？**
+
+- 点击「暂停刷新」可固定当前列表，网络通信照常进行。按 <kbd>F5</kbd> 可手动刷新一次。
+- 要暂时阻止一条受支持的 TCP 连接收发数据，在详情里选择「临时阻断 60 秒」。如需提前解除，在「拦截规则」中打开这条记录并点击「立即恢复」。原会话若已超时，程序可能需要重连。
 
 <details>
 <summary><strong>如何查看同一个软件的多个实例？</strong></summary>
@@ -100,14 +105,16 @@ ICM 是一款 Windows 原生桌面工具。它从本机网络表读取 **TCP 连
 | 全局禁止该 IP | 本机所有程序发往该 IP 的出站流量 | 持久生效，共用该 IP 的其他服务也可能受影响。 |
 | 禁止程序联网 | 同一程序路径下所有实例的出站流量 | 持久生效，共享宿主进程内的其他服务也可能受影响。 |
 
-ICM 会将持久规则写入 Windows 防火墙。**退出 ICM 或重启电脑后，规则仍然有效。**创建规则时不会额外执行终止连接。实际效果取决于防火墙开关、组策略和网络环境。
+ICM 会将持久规则写入 Windows 防火墙。**退出 ICM 或重启电脑后，规则仍然有效。** 创建规则时不会主动断开已有连接。实际效果取决于防火墙开关、组策略和网络环境。
 
-在「拦截规则」中可结束临时阻断或逐条解除 ICM 创建的持久规则。若权限不足，选择「以管理员身份查看规则」。操作前请核对程序路径和目标范围。UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
+**解除持久规则**　进入「拦截规则」，打开 ICM 创建的规则，核对程序和目标范围后点击「解除拦截」并确认。若权限不足，选择「以管理员身份查看规则」。标记为「只读」的规则需在 Windows 防火墙中管理。
+
+UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 ## 后台与隐私
 
 - **连接数据留在本机。** ICM 不上传连接列表，不将列表保存为历史记录，也不抓取通信内容。
-- **收起后停止轮询。** 默认每 2 秒刷新一次可见列表。收起后通常会释放界面进程，重新打开时再次采集，搜索、翻页和临时筛选也会重置。仍有待确认的操作或临时阻断时，所需进程会保留。彻底退出 ICM 会解除临时阻断。
+- **收起后停止轮询。** 可见列表默认每 2 秒刷新一次，也可在设置中选择 1、5 或 10 秒。收起后通常会释放界面进程，重新打开时再次采集，搜索、翻页和临时筛选也会重置。仍有待确认的操作或临时阻断时，所需进程会保留。彻底退出 ICM 会解除临时阻断。
 - **偏好按当前账户保存。** 安装版使用 `HKCU\Software\ICM\Preferences`，便携版写入同目录的 `ICM.settings.ini`。默认不注册开机启动。
 
 ## 安装与更新
@@ -122,14 +129,15 @@ ICM 会将持久规则写入 Windows 防火墙。**退出 ICM 或重启电脑后
 
 **ICM (Internet Connection Manager)** is a native Windows app for inspecting TCP connections and local UDP endpoints. Search by process name, PID, IP address or port, then open a row to see the executable path and connection details.
 
-**Try the example above.** Press <kbd>Ctrl</kbd> + <kbd>F</kbd> and search for `993`. In the sample data, PID `1136` owns the connection to `203.0.113.23:993`. Open **应用进程** (Processes) and select that PID to see its other connections. Pausing the list keeps network traffic flowing.
+**Try the example above.** Press <kbd>Ctrl</kbd> + <kbd>F</kbd> and search for `993`. In the sample data, PID `1136` owns the connection to `203.0.113.23:993`. Under **应用进程** (Processes), select that PID and click **查看该进程连接** to see its two TCP connections and four local UDP endpoints. Pausing the list leaves traffic unaffected.
 
 | Task | What ICM does |
 | --- | --- |
 | Inspect connections by app | Compare endpoint counts by PID. The optional Explorer command finds running instances by exact EXE path without launching the file. |
 | Close one connection | Ends an established IPv4 TCP connection after checking the process identity. The app can reconnect. |
-| Block temporarily | Blocks both directions for a supported non-loopback IPv4 or IPv6 TCP endpoint pair for up to 60 seconds. End the block early under **拦截规则** (Rules). |
+| Block temporarily | Blocks both directions for a supported non-loopback IPv4 or IPv6 TCP endpoint pair for up to 60 seconds. To end it early, open the entry under **拦截规则** (Rules) and click **立即恢复** (Resume). |
 | Set an outbound rule | Restrict an executable, a remote IP, or an executable and a specific remote IP and TCP port. Windows Firewall keeps these rules until you remove them. |
+| Remove a rule | Open an ICM rule under **拦截规则** (Rules), check its scope and confirm **解除拦截** (Unblock). Manage read-only entries in Windows Firewall. |
 
 **Privacy** — ICM reads local network tables. It does not capture packet contents, upload the connection list or keep a connection history. Polling stops when the window is hidden in the tray.
 
@@ -170,10 +178,10 @@ ICM 会将持久规则写入 Windows 防火墙。**退出 ICM 或重启电脑后
 | `.\tests\snapshot-bench.cmd ..\ICM-1.0.4\src` | 与相邻目录中的 1.0.4 源码对比快照、排序、筛选和内存分配。 |
 | `.\tests\view-bench.cmd ..\ICM-1.0.4\src` | 对比连接列表与进程分组的顺序、计数及构建耗时。 |
 | `.\build.cmd preview` | 构建独立的离屏预览测试程序。 |
-| `.\build\preview.exe --preview` | 通过示例数据生成预览，检查 32 种主题组合的渲染、色块命中、文字对比度和图标转换。另在五档 DPI 下对比局部刷新和完整重绘。 |
+| `.\build\preview.exe --preview` | 用模拟连接生成界面预览，检查控件响应，并在五档 DPI 下对比局部刷新和完整重绘。 |
 | `.\tests\performance.ps1 -Seconds 30 -WarmupSeconds 4 -Output .\build\performance.json` | 用无配置的便携版按秒采样托盘与前台，保存结果并正常退出。 |
 | `.\build\preview.exe --soak 60` | 运行 60 秒离屏压力测试。将参数改为 43200 可测试 12 小时，休眠时间不计入。日志位于预览程序旁的 soak 子目录。 |
-| `.\tests\soak-report.ps1 -Path <metrics.csv 路径>` | 检查时长、绘制与点击区域比对、主题和 DPI 覆盖，并汇总句柄与内存。 |
+| `.\tests\soak-report.ps1 -Path <metrics.csv 路径>` | 检查测试时长、绘制结果、点击区域与 DPI 覆盖，并汇总句柄与内存。 |
 | `.\tests\tray.ps1 -Seconds 20` | 在没有运行中实例时测量空闲托盘进程，测试后自行退出。 |
 | `.\dist\ICM.exe --tray` | 仅启动托盘。 |
 | `.\dist\ICM.exe --exit` | 正常退出当前会话的 ICM。 |
