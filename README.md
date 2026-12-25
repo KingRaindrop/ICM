@@ -1,7 +1,7 @@
 # ICM 网络连接管理器
 本项目仍处于测试阶段
 
-[下载 1.0.5 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.5) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.5.md) · [安装与验签](docs/installer.md)
+[下载 1.0.10 Beta](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) · [更新日志](CHANGELOG.md) · [发行验证](docs/validation-1.0.10.md) · [安装与验签](docs/installer.md)
 
 ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP 本地端点，终止单条 IPv4 TCP 连接，或对指定目标设置临时阻断和防火墙规则。要求 Windows 10 1709 或更高版本。安装和日常查看使用当前账户权限，管理网络连接和系统规则时按需请求管理员授权。
 
@@ -11,10 +11,10 @@ ICM 是 Windows x64 原生桌面工具，可按进程查看 TCP 连接和 UDP �
 
 ## 安装版与便携版
 
-从 [GitHub Releases](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.5) 的 Assets 下载所需版本。1.0.5 Beta 沿用 1.0.4 的 **ICM Software 自签名证书**。Windows 默认不信任该证书，SmartScreen 仍可能提示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
+从 [GitHub Releases](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.10) 的 Assets 下载所需版本。1.0.10 Beta 沿用 1.0.4 的 **ICM Software 自签名证书**。Windows 默认不信任该证书，SmartScreen 仍可能提示警告或阻止运行。请先[核对文件摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
 
-- **安装版**　双击 `ICM-Setup-1.0.5-x64.exe`。默认路径为 `%LOCALAPPDATA%\Programs\ICM`。首次安装请选择空的本地目录。默认创建开始菜单快捷方式并安装离线指南，也可勾选桌面快捷方式和 EXE 文件右键菜单。安装器跟随 Windows 界面语言，也可指定 `/LANG=zh` 或 `/LANG=en`。
-- **便携版**　将 `ICM-Portable-1.0.5-x64.zip` 解压到可写目录，运行其中的 `ICM.exe`。更新或删除便携版前先从托盘退出。需要保留偏好时，请备份同目录的 `ICM.settings.ini`。
+- **安装版**　双击 `ICM-Setup-1.0.10-x64.exe`。默认路径为 `%LOCALAPPDATA%\Programs\ICM`。首次安装请选择空的本地目录。默认创建开始菜单快捷方式并安装离线指南，也可勾选桌面快捷方式和 EXE 文件右键菜单。安装器跟随 Windows 界面语言，也可指定 `/LANG=zh` 或 `/LANG=en`。
+- **便携版**　将 `ICM-Portable-1.0.10-x64.zip` 解压到可写目录，运行其中的 `ICM.exe`。更新或删除便携版前先从托盘退出。需要保留偏好时，请备份同目录的 `ICM.settings.ini`。
 - 右键菜单中的「在 ICM 中查看网络连接」按文件路径筛选进程。不会运行选中的 EXE。在 Windows 11 中该命令可能位于「显示更多选项」。
 - 升级、修复或卸载之前先从托盘退出安装版。新版沿用原目录和选择，同版本进入修复，低版本拒绝覆盖。可从 Windows 设置的「应用」列表卸载。交互卸载可选择逐条查看并解除 ICM 规则。默认与静默卸载保留持久规则。
 
@@ -61,8 +61,9 @@ UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不�
 
 ## 性能与稳定性
 
-1.0.5 让同一进程的多条连接共享名称和完整路径，减少刷新时的重复分配。默认排序会先计算每条连接的优先级。管理操作仍会重新核验进程身份和目标连接。
+1.0.10 在一次搜索中复用重复长路径的匹配结果。读取不同网络表时会重新核对进程身份，避免将旧连接归到复用同一 PID 的新进程。管理操作仍会复核目标连接。
 
+- [1.0.10 稳定性和性能复查](docs/validation-1.0.10-resilience.md)记录了网络采样、托盘通信、绘制和资源占用的对照结果。
 - [1.0.4 与 1.0.5 前台性能对照](docs/performance-1.0.5.md)分别列出大列表基准和真实系统采样，便于区分列表处理耗时与整机 CPU 占用。
 - [1.0.3 离屏渲染 12 小时观察](docs/stability-12h.md)使用模拟连接，记录画面一致性、内存和句柄变化。[1.0.4 发行验证](docs/validation-1.0.4.md)记录了此前版本的签名和安装测试。
 - [1.0.1 与 1.0.2 资源对比](docs/performance.md)包括空闲托盘、实时连接窗口和大列表构建耗时。
@@ -79,6 +80,7 @@ UDP 表只列出本地端点，无法在该表中识别远端会话。IPv6 不�
 | `.\release.cmd -Test` | 在当前用户环境实际创建随机标识的测试注册表项、快捷方式、右键命令，验证升级和卸载。 |
 | `.\build.cmd` | 仅在项目内生成开发用便携版 `dist\ICM.exe`。重新编译前先从托盘退出运行中的旧版。 |
 | `.\tests\run.cmd` | 执行 TCP/UDP 回环、进程分组与筛选、模拟提权操作、模拟双向过滤和防火墙内存草稿测试。无权读取规则时标记 SKIP。 |
+| `.\tests\interactions.cmd --stress` | 执行 100 万步离线交互压力测试，覆盖刷新、筛选、分页、缩放和任务切换。 |
 | `.\tests\snapshot-bench.cmd ..\ICM-1.0.4\src` | 与相邻目录中的 1.0.4 源码对比快照、排序、筛选和内存分配。 |
 | `.\tests\view-bench.cmd ..\ICM-1.0.4\src` | 对比连接列表与进程分组的顺序、计数及构建耗时。 |
 | `.\build.cmd preview` | 构建独立的离屏预览测试程序。 |

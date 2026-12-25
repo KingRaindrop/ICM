@@ -59,11 +59,14 @@ int runRuleViewer(bool english) {
             detail += to_wstring(rule.port);
         } else detail += txt(L"全部协议和端口", L"All protocols and ports");
         detail += txt(L"\n\n编号　", L"\n\nID    ") + rule.id;
+        if (rule.customScope) detail += txt(
+            L"\n\n此规则有额外限制，请在 Windows 防火墙中查看和管理。",
+            L"\n\nThis rule has additional restrictions. Review and manage it in Windows Firewall.");
         TASKDIALOG_BUTTON buttons[3]{};
         unsigned count = 0;
         if (index > 0) buttons[count++] = {previous, txt(L"上一条", L"Previous")};
         if (index + 1 < rules.size()) buttons[count++] = {next, txt(L"下一条", L"Next")};
-        buttons[count++] = {remove, txt(L"解除此规则…", L"Remove this rule…")};
+        if (!rule.customScope) buttons[count++] = {remove, txt(L"解除此规则…", L"Remove this rule…")};
         TASKDIALOGCONFIG dialog{};
         dialog.cbSize = sizeof(dialog);
         dialog.pszWindowTitle = title;
@@ -82,7 +85,7 @@ int runRuleViewer(bool english) {
         }
         if (choice == previous && index > 0) --index;
         else if (choice == next && index + 1 < rules.size()) ++index;
-        else if (choice == remove) {
+        else if (choice == remove && !rule.customScope) {
             // Reuse the elevated action's ownership checks, explicit confirmation
             // and post-confirmation revalidation. No external arguments or IPC.
             wchar_t exe[] = L"ICM", command[] = L"--manage";

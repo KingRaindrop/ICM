@@ -82,16 +82,11 @@ begin
     WizardForm.DirEdit.Text := Dir;
 end;
 
-function Choice(const Name: String; Selected: Boolean): String;
-begin
-  if Selected then Result := Name else Result := '!'+Name;
-end;
-
 procedure ApplyChoices;
 begin
-  WizardSelectComponents('core,' + Choice('guide', GuideBox.Checked));
-  WizardSelectTasks(Choice('desktopicon',DesktopBox.Checked)+','+
-    Choice('startmenu',StartBox.Checked)+','+Choice('contextmenu',VerbBox.Checked));
+  WizardSelectComponents('core,' + SelectionToken('guide', GuideBox.Checked));
+  WizardSelectTasks(SelectionToken('desktopicon',DesktopBox.Checked)+','+
+    SelectionToken('startmenu',StartBox.Checked)+','+SelectionToken('contextmenu',VerbBox.Checked));
 end;
 
 procedure EnableChoices(Enable: Boolean);
@@ -208,7 +203,6 @@ begin
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
-var Options: String; I: Integer;
 begin
   LayoutButtons;
   if CurPageID=wpSelectDir then begin
@@ -216,15 +210,11 @@ begin
     IsBusy := False;
     WizardForm.NextButton.Visible := True;
     if not OptionsLoaded then begin
-      if not RegQueryStringValue(HKCU,StateKey,'Options',Options) then Options := 'startmenu';
-      for I := 1 to ParamCount do
-        if CompareText(Copy(ParamStr(I),1,7),'/TASKS=')=0 then
-          Options := Copy(ParamStr(I),8,Length(ParamStr(I)));
-      Options := ','+Lowercase(Options)+',';
-      DesktopBox.Checked := Pos(',desktopicon,',Options)>0;
-      StartBox.Checked := Pos(',startmenu,',Options)>0;
-      VerbBox.Checked := Pos(',contextmenu,',Options)>0;
-      GuideBox.Checked := WizardIsComponentSelected('guide');
+      DesktopBox.Checked := InitialTask('desktopicon');
+      StartBox.Checked := InitialTask('startmenu');
+      VerbBox.Checked := InitialTask('contextmenu');
+      if MissingComponentChoice then GuideBox.Checked := OldGuideHash<>''
+      else GuideBox.Checked := WizardIsComponentSelected('guide');
       OptionsLoaded := True;
     end;
     Hint.Font.Color := Good;
@@ -293,6 +283,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep=ssInstall then begin
     Installing := True;
+    BeginUpdate;
     Started := Clock;
     LastPct := -1;
   end;

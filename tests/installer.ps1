@@ -64,7 +64,7 @@ function Get-TestUninstaller {
     $path
 }
 
-function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', [switch]$Reject) {
+function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', [switch]$Reject, [switch]$Blocked, [switch]$LateFailure, [switch]$Foreign) {
     Assert-PlainPath $root
     Assert-PlainPath $tempDir
     if (Test-Path -LiteralPath $app) { Assert-PlainPath $app }
@@ -76,12 +76,22 @@ function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', 
         $package = if ($File -eq $old.Path) { $old } else { $new }
         Assert-Check ((Get-FileHash -LiteralPath $File).Hash -eq $package.Hash) 'Test package changed'
         $flags += " /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS $Options"
+        if ($LateFailure) { $flags += ' /ICMLockAfterCore=1' }
     } else {
         Assert-Check ($File -eq (Get-TestUninstaller)) 'Unverified uninstaller'
     }
     $process = Start-Process -FilePath $File -ArgumentList $flags -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
     try { $code = $process.ExitCode } finally { $process.Dispose() }
-    if ($Reject) {
+    if ($LateFailure) {
+        $detail = Get-Content -LiteralPath $log -Raw
+        Assert-Check ($code -ne 0 -and $detail -match 'ICM test lock acquired after core replacement' -and
+            $detail -match 'Rolling back changes' -and $detail -match 'ICM restored previous ICM.exe') "Expected a rollback after replacing the core (exit $code). See $log"
+    } elseif ($Foreign) {
+        Assert-Check ($File -eq $new.Path -and $code -eq 7) "Expected task conflict (exit $code). See $log"
+    } elseif ($Blocked) {
+        $refused = if ($File -eq $new.Path) { $code -eq 7 } else { $code -ne 0 }
+        Assert-Check ($refused -and (Get-Content -LiteralPath $log -Raw) -match 'ICM file unavailable:') "Expected a file conflict (exit $code). See $log"
+    } elseif ($Reject) {
         Assert-Check ($code -in 1,2) "Downgrade was not rejected at initialization (exit $code). See $log"
     } else {
         Assert-Check ($code -eq 0) "$Stage failed (exit $code). See $log"
@@ -217,6 +227,64 @@ function Remove-SentinelFixtures {
     }
 }
 
+function Test-TaskConflicts([switch]$EmptyTasks) {
+    # Both entries have the usual target but were added after deselection.
+    # Refuse to claim them, even if the separate Options value is stale.
+    Assert-Check (!(Test-Path -LiteralPath $desktop) -and !(Test-Path -LiteralPath $context)) 'Unexpected task fixture collision'
+    $command = '"{0}" --inspect "%1"' -f $exe
+    $hash = $null
+    $saved = Get-RegValue $setup 'Options'
+    try {
+        Assert-PlainPath ([IO.Path]::GetDirectoryName($desktop))
+        $link = $shell.CreateShortcut($desktop)
+        try {
+            $link.TargetPath = $exe
+            $link.Description = $token
+            $link.Save()
+        } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+        Assert-Shortcut $desktop $true
+        $hash = (Get-FileHash -LiteralPath $desktop).Hash
+        [void](New-Item -Path $context -Value $token)
+        [void](New-Item -Path "$context\command" -Value $command)
+        Set-ItemProperty -LiteralPath $setup -Name Options -Value 'desktopicon,startmenu,contextmenu'
+        if ($EmptyTasks) {
+            # An explicit empty selection is valid and wins over stale Options.
+            Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Tasks' -Value ''
+            Invoke-TestSetup $new.Path '11-repair-empty' '/MERGETASKS=!desktopicon,!startmenu,!contextmenu'
+            Assert-Shortcut $programs $false
+            Assert-Check ((Get-RegValue $setup 'Options') -ceq '') 'Repair did not preserve the empty task selection'
+            Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Tasks' -Value ''
+            Set-ItemProperty -LiteralPath $setup -Name Options -Value 'desktopicon,startmenu,contextmenu'
+            Invoke-TestUninstall '12-uninstall-empty' {}
+        } else {
+            foreach ($task in 'desktopicon','contextmenu') {
+                Invoke-TestSetup $new.Path "04-foreign-$task" "/TASKS=startmenu,$task /COMPONENTS=core" -Foreign
+            }
+            Invoke-TestSetup $new.Path '04-retain-foreign' '/TASKS=startmenu /COMPONENTS=core'
+        }
+        Assert-Check ((Get-FileHash -LiteralPath $desktop).Hash -eq $hash) 'Setup changed the manual shortcut'
+        Assert-Check ((Get-RegValue $context '') -ceq $token -and (Get-RegValue "$context\command" '') -ceq $command) 'Setup changed the manual menu'
+        if ($EmptyTasks) { Write-Host 'PASS  Explicit empty tasks preserved manual items during repair and uninstall despite stale Options' }
+        else { Write-Host 'PASS  Same-target manual shortcut and menu survived task conflicts and repair' }
+    } finally {
+        if ((Test-Path -LiteralPath $setup) -and (Get-RegValue $setup 'Options') -ceq 'desktopicon,startmenu,contextmenu') {
+            Set-ItemProperty -LiteralPath $setup -Name Options -Value $saved
+        }
+        if ($hash -and (Test-Path -LiteralPath $desktop)) {
+            Assert-PlainPath $desktop
+            if ((Get-FileHash -LiteralPath $desktop).Hash -eq $hash) { [IO.File]::Delete($desktop) }
+        }
+        foreach ($path in @("$context\command", $context)) {
+            if (!(Test-Path -LiteralPath $path)) { continue }
+            $expected = if ($path -eq $context) { $token } else { $command }
+            $key = Get-Item -LiteralPath $path
+            try { $ours = !$key.SubKeyCount -and $key.ValueCount -eq 1 -and $key.GetValue('') -ceq $expected }
+            finally { $key.Dispose() }
+            if ($ours) { Remove-Item -LiteralPath $path }
+        }
+    }
+}
+
 function Test-UpgradeLifecycle {
     $app = $customApp
     $exe = Join-Path $app 'ICM.exe'
@@ -239,6 +307,35 @@ function Test-UpgradeLifecycle {
         [IO.File]::WriteAllText($sentinel, $token)
         $seeded = $true
 
+        $remover = Get-TestUninstaller
+        $journal = [IO.Path]::ChangeExtension($remover,'.dat')
+        $original = @{}
+        foreach ($file in @($exe,$guide,$remover,$journal)) { $original[$file] = (Get-FileHash -LiteralPath $file).Hash }
+        $record = @{}
+        foreach ($field in @('Options','CoreSHA256','GuideSHA256')) { $record[$field] = Get-RegValue $setup $field }
+        foreach ($file in @($exe,$guide,$remover,$journal,$desktop,$programs)) {
+            Assert-PlainPath $file
+            $locked = [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            $name = if ($file -eq $desktop) { 'desktop' } elseif ($file -eq $programs) { 'startmenu' } else { [IO.Path]::GetFileName($file) }
+            try { Invoke-TestSetup $new.Path "01-busy-$name" -Blocked }
+            finally { $locked.Dispose() }
+            Assert-Installed $old.Version $true
+            foreach ($prior in $original.Keys) {
+                Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Blocked upgrade changed $prior"
+            }
+        }
+        Write-Host 'PASS  Upgrade refused locked program, guide, uninstaller, journal and shortcuts before writing'
+        Invoke-TestSetup $new.Path '01-rollback' '/TASKS=startmenu /COMPONENTS=core' -LateFailure
+        Assert-Installed $old.Version $true
+        foreach ($prior in $original.Keys) {
+            Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Rollback changed $prior"
+        }
+        foreach ($field in $record.Keys) {
+            Assert-Check ((Get-RegValue $setup $field) -ceq $record[$field]) "Rollback changed $field"
+        }
+        Assert-Check (!(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Rollback left a backup'
+        Write-Host 'PASS  Late Inno failure restored the old files, registration, options and preferences'
+
         # No /DIR, /TASKS or /COMPONENTS. Setup must recover all previous choices.
         Invoke-TestSetup $new.Path '02-upgrade'
         Assert-Installed $new.Version $true
@@ -250,9 +347,32 @@ function Test-UpgradeLifecycle {
         Assert-Check ((Get-FileHash -LiteralPath $exe).Hash -eq $expected) 'Downgrade altered ICM.exe'
         Write-Host 'PASS  Downgrade rejected without replacing the installed executable'
 
+        $priorOptions = Get-RegValue $setup 'Options'
+        Assert-PlainPath $desktop
+        foreach ($share in @([IO.FileShare]::Read,[IO.FileShare]::None)) {
+            $locked = [IO.File]::Open($desktop,[IO.FileMode]::Open,[IO.FileAccess]::Read,$share)
+            try {
+                Invoke-TestSetup $new.Path "03-locked-keep-$share" $allOptions -Blocked
+                Invoke-TestSetup $new.Path "03-locked-choice-$share" '/TASKS=startmenu /COMPONENTS=core' -Blocked
+                Invoke-TestSetup (Get-TestUninstaller) "03-locked-uninstall-$share" -Blocked
+            } finally { $locked.Dispose() }
+            Assert-Installed $new.Version $true
+            Assert-Check ((Get-RegValue $setup 'Options') -ceq $priorOptions) 'Blocked operation lost task ownership'
+            Write-Host "PASS  Shortcut lock ($share) preserved registration, preferences, menu and options for retry"
+        }
+
         Invoke-TestSetup $new.Path '04-minimal' '/TASKS=startmenu /COMPONENTS=core'
         Assert-Installed $new.Version $false
+        Assert-Check ($null -eq (Get-RegValue $setup 'GuideSHA256')) 'Deselection left a stale guide digest'
         Write-Host 'PASS  Disabled optional components and tasks were removed'
+        Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Components' -Value 'core,invalid'
+        Set-ItemProperty -LiteralPath $setup -Name GuideSHA256 -Value 'damaged'
+        Invoke-TestSetup $new.Path '04-bad-component-and-digest'
+        Assert-Installed $new.Version $false
+        Assert-Check ($null -eq (Get-RegValue $setup 'GuideSHA256')) 'Repair retained a malformed guide digest'
+        Write-Host 'PASS  Two damaged records did not add the optional guide during repair'
+        Test-TaskConflicts
+        Assert-Installed $new.Version $false
 
         # Replace just this test copy with a zero-length file, without writing
         # through an existing file handle, symlink or hard link.
@@ -267,7 +387,25 @@ function Test-UpgradeLifecycle {
 
         Invoke-TestSetup $new.Path '06-full' $allOptions
         Assert-Installed $new.Version $true
+        foreach ($field in @('CoreSHA256','GuideSHA256')) {
+            Remove-ItemProperty -LiteralPath $setup -Name $field
+        }
+        Invoke-TestSetup $new.Path '06-rebuild-record'
+        Assert-Installed $new.Version $true
+        Assert-Check ((Get-RegValue $setup 'CoreSHA256') -eq $expected -and
+            (Get-RegValue $setup 'GuideSHA256') -eq (Get-FileHash -LiteralPath $guide).Hash) 'Repair did not restore package digests'
+        Write-Host 'PASS  Same-version repair restored both missing registry digests'
+        Set-ItemProperty -LiteralPath $setup -Name CoreSHA256 -Value 'damaged'
+        Set-ItemProperty -LiteralPath $setup -Name GuideSHA256 -Value ('0'*64)
+        Invoke-TestSetup $new.Path '06-recover-corrupt'
+        Assert-Installed $new.Version $true
+        Assert-Check ((Get-RegValue $setup 'CoreSHA256') -eq $expected -and
+            (Get-RegValue $setup 'GuideSHA256') -eq (Get-FileHash -LiteralPath $guide).Hash) 'Repair did not restore corrupt digests'
+        Write-Host 'PASS  Same-version repair restored both corrupt registry digests'
+        Assert-Check ((Get-RegValue $uninstall 'Inno Setup: Selected Tasks') -ceq (Get-RegValue $setup 'Options')) 'Inno task record mismatch'
+        Remove-ItemProperty -LiteralPath $setup -Name 'Options'
         Invoke-TestUninstall '07-uninstall' { Assert-SentinelUninstall }
+        Write-Host 'PASS  Missing Options recovered from the Inno task record during uninstall'
         Write-Host 'PASS  Uninstall preserved the unrelated file and registry value'
     } finally {
         Remove-FailedTestInstall '98-cleanup-custom'
@@ -289,8 +427,43 @@ function Test-CleanLifecycle {
         Assert-Check (!(Test-Path -LiteralPath $prefs)) 'Fresh setup unexpectedly wrote application preferences'
         Assert-Check ((Get-RegValue $setup 'Options') -eq 'startmenu') 'Incorrect default task list'
         Write-Host 'PASS  Default destination, Start menu only, guide included'
+
+        # Invalid Inno data must not enable a desktop link or drop the guide.
+        # An explicit task override still wins over saved selections.
+        Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Tasks' -Value 'desktopicon,DESKTOPICON'
+        Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Components' -Value 'core,invalid'
+        Invoke-TestSetup $new.Path '08-repair-selections'
+        Assert-Installed $new.Version $true -DefaultTasks
+        Assert-Check ((Get-RegValue $setup 'Options') -ceq 'startmenu') 'Repair introduced unrequested tasks'
+        Assert-Check ((Get-RegValue $uninstall 'Inno Setup: Selected Components') -ceq 'core,guide') 'Guide selection not restored'
+        Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Tasks' -Value 'desktopicon,DESKTOPICON'
+        Invoke-TestSetup $new.Path '08-merge-corrupt' '/MERGETASKS=contextmenu'
+        Assert-Shortcut $desktop $false
+        Assert-Shortcut $programs $true
+        Assert-Check ((Get-RegValue $setup 'Options') -ceq 'startmenu,contextmenu' -and
+            (Test-Path -LiteralPath $context)) 'Merge inherited unexpected options from the corrupt task list'
+        Write-Host 'PASS  Merge applied only the requested changes to the verified task selection'
+        Invoke-TestSetup $new.Path '08-merge-tasks' '/MERGETASKS=desktopicon,!contextmenu'
+        Assert-Shortcut $desktop $true
+        Assert-Shortcut $programs $true
+        Assert-Check (!(Test-Path -LiteralPath $context)) 'Merge unexpectedly created a menu'
+        Invoke-TestSetup $new.Path '08-reset-tasks' '/TASKS=startmenu'
+        Assert-Installed $new.Version $true -DefaultTasks
+        Write-Host 'PASS  Silent repair recovered selected tasks and guide, preserving explicit task overrides'
+        $remover = Get-TestUninstaller
+        $locked = [IO.File]::Open($remover,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try { Invoke-TestSetup $remover '08-locked-uninstaller' -Blocked }
+        finally { $locked.Dispose() }
+        Assert-Installed $new.Version $true -DefaultTasks
+        Remove-ItemProperty -LiteralPath $setup -Name 'GuideSHA256'
+        Set-ItemProperty -LiteralPath $uninstall -Name 'Inno Setup: Selected Tasks' -Value 'desktopicon,DESKTOPICON'
         Invoke-TestUninstall '09-clean-uninstall' { Assert-TestAbsent }
-        Write-Host 'PASS  Clean uninstall removed the directory, shortcuts, menu and registration'
+        Write-Host 'PASS  Retry recovered Options after corrupt Inno tasks and removed all items despite a lost guide digest'
+        $token = [guid]::NewGuid().ToString('N')
+        Invoke-TestSetup $new.Path '10-no-tasks' '/MERGETASKS=!desktopicon,!startmenu,!contextmenu'
+        Assert-Shortcut $programs $false
+        Test-TaskConflicts -EmptyTasks
+        Assert-TestAbsent
     } finally {
         Remove-FailedTestInstall '99-cleanup-default'
     }

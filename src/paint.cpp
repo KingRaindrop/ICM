@@ -21,7 +21,7 @@ int Window::count() const {
 int Window::temporary(const Connection& c) const {
     for(size_t i=0;i<tasks.size();++i) {
         const auto& j=tasks[i];
-        if(j.job.op==Op::Pause && j.since && j.job.connection==c) return int(i);
+        if(j.job.op==Op::Pause && j.since && j.job.connection.sameEndpoint(c)) return int(i);
     }
     return -1;
 }
@@ -188,6 +188,12 @@ void Window::avatar(const Connection& c,float l,float y,float size) {
 }
 
 namespace {
+// Leave a full device pixel for the clipped redraw at either table edge.
+// Compact layouts can have fewer than one physical pixel per DIP.
+Box rowBounds(float x,float y,float span,float height,float scale) {
+    const float gap=scale<1.f ? 1.f/scale : 1.f;
+    return box(x+7,y+gap,span-14,height-2*gap);
+}
 std::array<float,8> columns(Page page,float s) {
     if(page==Connections){
         float app=s*.235f, rest=(s-app-285)*.5f;
@@ -244,7 +250,8 @@ void Window::row(int pos,Box r,bool recordHit){
             g.text(rule.path.empty()?L"所有应用":fileName(rule.path),box(x+21,r.top,cols[1]-15,height(r)),14,t.text,Left,true);
             g.text(rule.address.empty()?L"所有远程地址":rule.address,cell(1),14,t.text);
             g.text(rule.port?(rule.protocol==6?L"TCP ":L"UDP ")+to_wstring(rule.port):L"全部端口",cell(2),14,t.muted);
-            badge(rr,rule.enabled?L"已启用":L"已停用",rule.enabled?t.red:t.muted,rule.enabled?t.redBg:t.field);
+            if(rule.customScope)badge(rr,rule.enabled?L"启用·只读":L"停用·只读",t.warn,t.warnBg);
+            else badge(rr,rule.enabled?L"已启用":L"已停用",rule.enabled?t.red:t.muted,rule.enabled?t.redBg:t.field);
         }
     }
     g.icon(page==Connections?glyph::more:glyph::next,box(x+span-49,r.top,39,height(r)),page==Connections?18:14,t.muted);
@@ -272,14 +279,16 @@ void Window::table(float y){
     }
     y+=38;
     float avail=bottom-y-52;
+    const int oldCapacity=capacity;
     capacity=std::max(1,int(avail/(h<700?41:45)));
-    if(offset>=count()) offset=count()?((count()-1)/capacity)*capacity:0;
+    if(capacity>oldCapacity || offset>=count() || fitRestoredRules)fitPage();
+    fitRestoredRules=false;
     float rh=avail/capacity;
     int n=std::min(capacity,count()-offset);
     for(int i=0;i<n;i++){
         float topY=y+i*rh;
         if(i) g.line(x+20,std::floor(topY)+.5f,x+span-20,std::floor(topY)+.5f,t.divider);
-        row(offset+i,box(x+7,topY+1,span-14,rh-2));
+        row(offset+i,rowBounds(x,topY,span,rh,scale));
     }
     if(page==Rules && !error.empty()) button(FetchRules,box(x+span-236,h<630?53.f:64.f,228,36),glyph::shield,L"以管理员身份查看规则",2);
     if(!count()){
@@ -295,9 +304,17 @@ void Window::table(float y){
     }
     float foot=bottom-52;
     g.line(x+18,foot+.5f,x+span-18,foot+.5f,t.divider);
-    if(!error.empty() && count()) g.text(error,box(x+20,foot,span-244,52),13,t.red);
-    else if(pid && page==Connections){
-        button(ResetPid,box(x+16,foot+9,170,34),glyph::close,L"PID "+to_wstring(pid),2);
+    float statusLeft=x+20;
+    if(processFilter.pid && page==Connections){
+        button(ResetPid,box(x+16,foot+9,170,34),glyph::close,L"PID "+to_wstring(processFilter.pid),2);
+        statusLeft=x+198;
+    }
+    if(!error.empty() && count()){
+        if(!inspectPath.empty()){
+            g.text(L"精确路径筛选",box(statusLeft,foot,96,52),13,t.muted);
+            statusLeft+=102;
+        }
+        g.text(error,box(statusLeft,foot,x+span-252-statusLeft,52),13,t.red);
     }
     paintTotals(foot,n);
     float right=x+span;
@@ -306,7 +323,7 @@ void Window::table(float y){
 }
 
 void Window::paintTotals(float foot,int n){
-    if((error.empty() || !count()) && !(pid && page==Connections)){
+    if((error.empty() || !count()) && !(processFilter.pid && page==Connections)){
         auto total=(inspectPath.empty()?wstring{}:L"精确路径筛选    ·    ")+L"共 "+to_wstring(count())+(page==Processes?L" 个进程":L" 条记录");
         if(!lastUpdate.empty()) total+=L"     ·     更新于 "+lastUpdate;
         g.text(total,box(x+22,foot,span-256,52),13,t.muted);
@@ -321,7 +338,8 @@ void Window::paintTotals(float foot,int n){
 void Window::patchTable(const std::vector<int>& changed,bool cards,bool footer){
     const int n=std::min(capacity,count()-offset);
     const float foot=h-72;
-    g.beginUpdate();
+    // The model may already point at different rows than the visible frame.
+    if(!g.beginUpdate()){++paintFailures;resetInput();invalidate();return;}
     if(cards && page==Connections && h>=576){
         const float sy=h<630?67.f:84.f,sh=h<680?82.f:98.f;
         g.rect(box(x-2,sy-2,span+4,sh+4),t.bg);
@@ -340,22 +358,29 @@ void Window::patchTable(const std::vector<int>& changed,bool cards,bool footer){
         const float end=std::min(std::floor(foot*scale)/scale,y+(*last+1)*rh+2);
         g.clip({x+4,start,x+span-4,end});
         g.rect(box(x,y-5,span,foot-y+10),t.surface);
-        for(int i=std::max(0,*first-1);i<std::min(n,*last+2);++i){
+        const int from=std::max(0,*first-1),until=std::min(n,*last+2);
+        for(int i=from;i<until;++i){
             const float topY=y+i*rh;
             if(i)g.line(x+20,std::floor(topY)+.5f,x+span-20,std::floor(topY)+.5f,t.divider);
-            row(offset+i,box(x+7,topY+1,span-14,rh-2),false);
+            const auto bounds=rowBounds(x,topY,span,rh,scale);
+            row(offset+i,bounds,false);
         }
+        // Match render(): at fractional scales a separator and the adjacent
+        // focus ring can share pixels, so paint the ring last in both paths.
+        const int selectedRow=focus-Row;
+        if(selectedRow>=from && selectedRow<until)
+            g.border(rowBounds(x,y+selectedRow*rh,span,rh,scale),9,t.primary,2);
         g.unclip();
     }
     if(footer){
         // The PID chip and paging controls are outside the two text areas.
-        const float left=pid && page==Connections?x+span-245:x+20;
+        const float left=processFilter.pid && page==Connections?x+span-245:x+20;
         g.clip({left,foot+7,x+span-110,foot+45});
         g.rect(box(x,foot,span,52),t.surface);
         paintTotals(foot,n);
         g.unclip();
     }
-    if(!g.end()){++paintFailures;invalidate();}
+    if(!g.end()){++paintFailures;resetInput();invalidate();}
 }
 
 void Window::options(){
@@ -476,8 +501,9 @@ void Window::dialog(){
         info(115,L"远程地址",selected.address.empty()?L"所有地址":selected.address,selected.address.empty()?0:ClipAddress);
         info(150,L"协议端口",selected.port?(selected.protocol==6?L"TCP ":L"UDP ")+to_wstring(selected.port):L"所有协议和端口");
         info(185,L"规则状态",selected.enabled?L"已启用":L"已停用");
-        g.text(L"持久规则保存在 Windows 防火墙中，退出 ICM 后依然保留。",box(left,y+220,520,35),13,t.muted);
-        button(DeleteRule,box(right-142,y+267,142,40),glyph::remove,L"解除拦截",3);
+        g.text(selected.customScope?L"此规则有额外限制，请在 Windows 防火墙中查看和管理。":
+               L"持久规则保存在 Windows 防火墙中，退出 ICM 后依然保留。",box(left,y+220,520,35),13,t.muted);
+        button(DeleteRule,box(right-142,y+267,142,40),glyph::remove,L"解除拦截",3,!selected.customScope);
         return;
     }
     info(77,L"程序路径",c.path().empty()?L"无法读取路径":c.path(),c.path().empty()?0:ClipPath);
@@ -516,13 +542,13 @@ void Window::dialog(){
     button(Program,box(left+363,y+402,157,42),nullptr,L"禁止程序联网",5,program);
 }
 
-void Window::render(){
+bool Window::render(){
     hits.clear();
     bool compact=w<1040;
     rail=compact?86.f:180.f;
     x=rail+(compact?7.f:17.f);
     span=w-x-(compact?14.f:24.f);
-    g.begin(t.bg);
+    if(!g.begin(t.bg))return false;
     navigation();
     top();
     if(page==Settings) options();
@@ -547,14 +573,19 @@ void Window::render(){
     if(detail) dialog();
     if(!toast.empty()){
         float tw=std::min(550.f,std::max(290.f,float(toast.size())*14+78));
-        auto r=box((w-tw)/2,h-69,tw,48);
+        // At minimum height the full connection dialog extends into the
+        // usual notice area. Move only the notice, keeping buttons stationary.
+        const bool tight=h<550 && detail && page==Connections && temporary(chosen)<0;
+        auto r=box((w-tw)/2,h-(tight?54.f:69.f),tw,48);
         g.pill(r,14,t.text);
         g.text(toast,box(r.left+18,r.top,tw-63,48),14,t.surface);
         region(CloseToast,r);
         g.icon(glyph::close,box(r.right-44,r.top,40,48),14,t.surface);
     }
+    if(focus && !hasControl(focus))focus=Nil;
     if(focus){
         for(const auto& item:hits)if(item.id==focus && width(item.region)<w)g.border(item.region,9,t.primary,2);
     }
+    return true;
 }
 } // namespace icm

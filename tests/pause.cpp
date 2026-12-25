@@ -13,8 +13,8 @@
 #include <cstdio>
 
 static struct {
-    bool current{true}, v6{}, failBegin{}, failAdd{}, failDelete{}, failCommit{}, open{}, transaction{};
-    int adds{}, deletes{}, commits{}, aborts{}, closes{};
+    bool current{true}, v6{}, failOpen{}, failBegin{}, failCommit{}, open{}, transaction{};
+    int failAdd{}, failDelete{}, adds{}, deletes{}, commits{}, aborts{}, closes{};
 } mock;
 
 bool icm::isCurrent(const Connection&) {
@@ -25,6 +25,7 @@ bool icm::isCurrent(const Connection&) {
 DWORD WINAPI FwpmEngineOpen0(const wchar_t* server, UINT32, SEC_WINNT_AUTH_IDENTITY_W*,
                              const FWPM_SESSION0* session, HANDLE* handle) {
     assert(!server && !mock.open && session && session->flags == FWPM_SESSION_FLAG_DYNAMIC);
+    if (mock.failOpen) return ERROR_ACCESS_DENIED;
     mock.open = true;
     *handle = &mock;
     return 0;
@@ -88,13 +89,13 @@ DWORD WINAPI FwpmFilterAdd0(HANDLE handle, const FWPM_FILTER0* f, PSECURITY_DESC
     assert(c[6].fieldKey == FWPM_CONDITION_FLAGS && c[6].matchType == FWP_MATCH_FLAGS_NONE_SET &&
            c[6].conditionValue.uint32 == FWP_CONDITION_FLAG_IS_LOOPBACK);
     *id = 200 + ++mock.adds;
-    return mock.failAdd && mock.adds == 2 ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+    return mock.adds == mock.failAdd ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
 }
 DWORD WINAPI FwpmFilterDeleteById0(HANDLE handle, UINT64 id) {
     assert(handle == &mock && mock.transaction && mock.commits == 1);
     ++mock.deletes;
     assert(id == UINT64(200 + mock.deletes));
-    return mock.failDelete && mock.deletes == 2 ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
+    return mock.deletes == mock.failDelete ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
 }
 
 int main() {
@@ -136,23 +137,41 @@ int main() {
     c = v4; c.remotePort = 65536; assert(!icm::canPause(c));
 
     mock = {};
+    mock.failOpen = true;
+    assert(!icm::PauseFilter{}.start(v4).empty() && !mock.open && !mock.closes && !mock.adds);
+    mock = {};
     mock.failBegin = true;
     assert(!icm::PauseFilter{}.start(v4).empty() && !mock.open && !mock.aborts && !mock.adds);
     mock = {};
     mock.current = false;
     assert(!icm::PauseFilter{}.start(v4).empty() && !mock.open && mock.adds == 0);
     assert(mock.aborts == 1 && !mock.commits);
-    mock = {};
-    mock.failAdd = true;
-    assert(!icm::PauseFilter{}.start(v4).empty());
-    assert(!mock.open && mock.aborts == 1 && !mock.commits);
+    for (int index : {1, 2}) {
+        mock = {};
+        mock.failAdd = index;
+        assert(!icm::PauseFilter{}.start(v4).empty());
+        assert(!mock.open && mock.aborts == 1 && !mock.commits && mock.closes == 1 && mock.adds == index);
+        mock = {};
+        mock.failDelete = index;
+        assert(icm::PauseFilter{}.start(v4).empty());
+        assert(!mock.open && mock.aborts == 1 && mock.commits == 1 && mock.closes == 1 && mock.deletes == index);
+    }
     mock = {};
     mock.failCommit = true;
     assert(!icm::PauseFilter{}.start(v4).empty());
     assert(!mock.open && mock.aborts == 1 && !mock.commits);
-    mock = {};
-    mock.failDelete = true;
-    assert(icm::PauseFilter{}.start(v4).empty());
-    assert(!mock.open && mock.aborts == 1 && mock.commits == 1);
+    // Teardown must close the dynamic session even if its explicit cleanup
+    // transaction cannot begin or commit.
+    for (bool begin : {true, false}) {
+        mock = {};
+        {
+            icm::PauseFilter filter;
+            assert(filter.start(v4).empty());
+            mock.failBegin = begin;
+            mock.failCommit = !begin;
+        }
+        assert(!mock.open && mock.closes == 1 && mock.commits == 1);
+        assert(mock.aborts == !begin && mock.deletes == (begin ? 0 : 2));
+    }
     std::puts("PASS: simulated WFP transactions, exact endpoints and error cleanup");
 }

@@ -16,8 +16,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
     std::wstring_view mode=argc>1?argv[1]:L"";
     int code=1;
     if(mode==L"--exit" && argc==2){
-        if(auto host=FindWindowW(icm::trayClass,nullptr))PostMessageW(host,WM_CLOSE,0,0);
-        code=0;
+        code=icm::requestTrayExit();
     }else if(argc==1 || (mode==L"--tray" && argc==2)){
         code=icm::runTray(mode==L"--tray");
     }else if(mode==L"--inspect" && argc==3 && icm::validInspectPath(argv[2])){

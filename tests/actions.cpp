@@ -18,13 +18,19 @@ using std::wstring;
 
 const wstring sampleGuid = L"{31415926-5358-9793-2384-626433832795}";
 const Rule original{sampleGuid, L"C:\\Demo\\测试 app.exe", L"198.51.100.4", 443, 6, true};
+enum class PauseCase { Normal, Stop, ParentExit, TargetExit, PreflightError, StartError, ReadyError, WaitError, Expiry };
 struct Fake {
     Connection row;
+    Connection* selectionDuringLaunch{};
     Rule added;
     HANDLE stop{};
-    wstring args, prompt;
+    wstring args, prompt, errorTitle, errorBody;
     bool admin = true, accept = true, current = true, cancelElevation{}, modified{};
-    int confirmations{}, errors{}, terminated{}, started{}, stopped{}, created{}, removed{}, lists{};
+    bool dialogError{};
+    PauseCase pause{};
+    void (*onConfirm)(Connection&){};
+    int scans{}, endpointChecks{}, duplicateAt{};
+    int confirmations{}, errors{}, terminated{}, started{}, stopped{}, created{}, removed{}, lists{}, restrictedAt{};
 } fake;
 
 BOOL fakeToken(HANDLE, DWORD, PHANDLE token) {
@@ -44,21 +50,49 @@ BOOL fakeLaunch(SHELLEXECUTEINFOW* info) {
         return FALSE;
     }
     fake.args = info->lpParameters;
+    if (fake.selectionDuringLaunch) ++fake.selectionDuringLaunch->remotePort;
     info->hProcess = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     return info->hProcess != nullptr;
 }
-int fakeDialog(HWND, const wchar_t* text, const wchar_t*, UINT style) {
+int fakeDialog(HWND, const wchar_t* text, const wchar_t* title, UINT style) {
     if ((style & MB_TYPEMASK) == MB_YESNO) {
         assert((style & MB_DEFMASK) == MB_DEFBUTTON2);
         ++fake.confirmations;
         fake.prompt = text;
+        if (fake.dialogError) return 0;
+        if (fake.accept && fake.onConfirm) fake.onConfirm(fake.row);
         return fake.accept ? IDYES : IDNO;
     }
+    assert(!fake.started || fake.stopped == 1); // Never keep a filter while reporting an error.
     ++fake.errors;
+    fake.errorTitle = title;
+    fake.errorBody = text;
     return IDOK;
+}
+DWORD fakeWait(DWORD count, const HANDLE* handles, BOOL all, DWORD timeout) {
+    assert(count == 3 && !all);
+    if (!timeout) {
+        switch (fake.pause) {
+        case PauseCase::Stop: return WAIT_OBJECT_0;
+        case PauseCase::ParentExit: return WAIT_OBJECT_0 + 1;
+        case PauseCase::TargetExit: return WAIT_OBJECT_0 + 2;
+        case PauseCase::PreflightError: return WAIT_FAILED;
+        default: break;
+        }
+    } else {
+        assert(timeout == 60000 && fake.started == 1 && !fake.stopped);
+        if (fake.pause == PauseCase::WaitError) return WAIT_FAILED;
+        if (fake.pause == PauseCase::Expiry) return WAIT_TIMEOUT;
+    }
+    return WaitForMultipleObjects(count, handles, all, 0);
+}
+BOOL fakeReady(HANDLE event) {
+    return fake.pause == PauseCase::ReadyError ? FALSE : SetEvent(event);
 }
 } // namespace
 
+#define WaitForMultipleObjects fakeWait
+#define SetEvent fakeReady
 #define ShellExecuteExW fakeLaunch
 #define MessageBoxW fakeDialog
 #define OpenProcessToken fakeToken
@@ -68,10 +102,21 @@ int fakeDialog(HWND, const wchar_t* text, const wchar_t*, UINT style) {
 #undef OpenProcessToken
 #undef MessageBoxW
 #undef ShellExecuteExW
+#undef SetEvent
+#undef WaitForMultipleObjects
 
 namespace icm {
-std::vector<Connection> scan(std::wstring&) { return {fake.row}; }
-bool isCurrent(const Connection& c) { return fake.current && c == fake.row; }
+std::vector<Connection> scan(std::wstring&) {
+    ++fake.scans;
+    if (fake.confirmations && !fake.current) return {};
+    return {fake.row};
+}
+bool isCurrent(const Connection& c) {
+    // The live endpoint lookup checks process creation, tuple and TCP state.
+    // It does not read the executable path.
+    ++fake.endpointChecks;
+    return fake.current && c.birth && c.sameEndpoint(fake.row) && c.state == fake.row.state;
+}
 bool canTerminate(const Connection& c) { return c.tcp && c.state == 5 && !c.v6; }
 bool canPause(const Connection& c) { return c.tcp && c.state == 5; }
 std::wstring terminateTcp(const Connection& c) {
@@ -82,6 +127,7 @@ std::wstring terminateTcp(const Connection& c) {
 std::wstring PauseFilter::start(const Connection& c) {
     assert(fake.accept && fake.confirmations == 1 && isCurrent(c));
     ++fake.started;
+    if (fake.pause == PauseCase::StartError) return L"Filter start failed";
     assert(SetEvent(fake.stop)); // Manual resume without a real 60-second wait.
     return {};
 }
@@ -89,6 +135,12 @@ PauseFilter::~PauseFilter() { ++fake.stopped; }
 std::vector<Rule> listRules(std::wstring&) {
     Rule item = original;
     ++fake.lists;
+    if (fake.lists == fake.duplicateAt) {
+        Rule copy = item;
+        copy.port = 8080;
+        return {item, copy};
+    }
+    if (fake.lists == fake.restrictedAt) item.customScope = true;
     if (fake.modified && fake.lists == 2) item.path = L"C:\\Other.exe";
     return {item};
 }
@@ -99,8 +151,9 @@ std::wstring addRule(const Rule& r) {
     ++fake.created;
     return {};
 }
-std::wstring removeRule(const std::wstring& key) {
+std::wstring removeRule(const std::wstring& key, const Rule* confirmed) {
     assert(fake.accept && fake.confirmations == 1 && key == sampleGuid && fake.lists == 2);
+    assert(confirmed && *confirmed == original);
     ++fake.removed;
     return {};
 }
@@ -123,13 +176,28 @@ int dispatch(const wstring& args, bool english = false) {
     return result;
 }
 
-int run(Op op) {
+void rejectField(const wstring& args, int field, wstring replacement) {
+    reset();
+    int argc{};
+    auto argv = CommandLineToArgvW((L"test.exe " + args).c_str(), &argc);
+    assert(argv && field < argc);
+    argv[field] = replacement.data();
+    assert(manage(argc, argv) == 1 && fake.errors == 1);
+    assert(!fake.scans && !fake.confirmations && !fake.created && !fake.started);
+    LocalFree(argv);
+}
+
+int run(Op op, bool reselect = false) {
     Job job{};
     Connection input = fake.row;
     input.image = {L"Untrusted.exe", L"C:\\Untrusted.exe"};
     assert(fake.row.path() == original.path);
+    const auto submitted = input;
+    if (reselect) fake.selectionDuringLaunch = &input;
     assert(launchAction(nullptr, op, input, sampleGuid, job).empty());
-    assert(job.process && job.op == op && job.connection == input);
+    fake.selectionDuringLaunch = nullptr;
+    assert(!reselect || input.remotePort != submitted.remotePort);
+    assert(job.process && job.op == op && job.connection == submitted);
     assert(fake.args.find(L".exe") == wstring::npos && fake.args.find(L"\\") == wstring::npos);
     if (op == Op::Pause) {
         assert(job.stop && job.ready && WaitForSingleObject(job.ready, 0) == WAIT_TIMEOUT);
@@ -137,7 +205,8 @@ int run(Op op) {
     } else assert(!job.stop && !job.ready);
     int code = dispatch(fake.args);
     if (job.ready) {
-        assert(WaitForSingleObject(job.ready, 0) == (code ? WAIT_TIMEOUT : WAIT_OBJECT_0));
+        const bool published = !code || fake.pause == PauseCase::WaitError;
+        assert(WaitForSingleObject(job.ready, 0) == (published ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
         CloseHandle(job.ready);
         CloseHandle(job.stop);
     }
@@ -152,20 +221,76 @@ int main() {
         fake.accept = false;
         assert(run(op) == 2 && fake.confirmations == 1 && !fake.errors);
         assert(!fake.terminated && !fake.started && !fake.created && !fake.removed);
+        reset();
+        fake.dialogError = true;
+        assert(run(op) == 1 && fake.confirmations == 1 && fake.errors == 1);
+        assert(!fake.terminated && !fake.started && !fake.created && !fake.removed);
     }
     reset();
     assert(run(Op::Terminate) == 0 && fake.terminated == 1);
     assert(fake.prompt.find(original.path) != wstring::npos);
+    // A different row can be selected while the shell is handling elevation.
+    // The task and the simulated confirmation must still refer to port 443.
+    reset();
+    assert(run(Op::Pause, true) == 0 && fake.started == 1 && fake.stopped == 1);
+    assert(fake.prompt.find(L"198.51.100.4:443") != wstring::npos);
     reset();
     fake.row.v6 = true;
     fake.row.local = L"2001:db8::1";
     fake.row.remote = L"2001:db8::2";
     assert(run(Op::Pause) == 0 && fake.started == 1 && fake.stopped == 1);
     assert(fake.prompt.find(L"[2001:db8::2]:443") != wstring::npos);
+    const auto pauseArgs = fake.args;
+    rejectField(pauseArgs, 12, L"0");
+    rejectField(pauseArgs, 13, L"18446744073709551616");
+    rejectField(pauseArgs, 14, L"bad-guid");
+    for (auto status : {PauseCase::Stop, PauseCase::ParentExit, PauseCase::TargetExit}) {
+        reset();
+        fake.pause = status;
+        assert(run(Op::Pause) == 2 && !fake.started && !fake.errors);
+    }
+    for (auto status : {PauseCase::PreflightError, PauseCase::StartError, PauseCase::ReadyError,
+                        PauseCase::WaitError, PauseCase::Expiry}) {
+        reset();
+        fake.pause = status;
+        const bool expired = status == PauseCase::Expiry;
+        assert(run(Op::Pause) == (expired ? 0 : 1) && fake.errors == !expired);
+        assert(fake.started == (status != PauseCase::PreflightError) && fake.stopped == fake.started);
+    }
+    std::puts("PASS: confirmation failures, pause preflight, signalling and cleanup before error reporting");
     reset();
     assert(run(Op::BlockTarget) == 0 && fake.created == 1 && !fake.terminated);
     assert(fake.added.path == original.path && fake.added.address == original.address &&
            fake.added.port == 443 && fake.added.protocol == 6);
+    assert(fake.scans == 2 && fake.endpointChecks == 0);
+    using Change = void (*)(Connection&);
+    const Change moved = [](Connection& c) { c.image = {c.name(), L"C:\\Moved\\测试 app.exe"}; };
+    const Change unreadable = [](Connection& c) { c.image = {}; };
+    const Change reused = [](Connection& c) { ++c.birth; };
+    const Change rotated = [](Connection& c) { ++c.localPort; };
+    const Change closing = [](Connection& c) { c.state = 8; };
+    for (const auto change : {moved, unreadable, reused, rotated, closing}) {
+        reset();
+        fake.onConfirm = change;
+        assert(run(Op::BlockTarget) == 1 && !fake.created && fake.errors == 1);
+        assert(fake.confirmations == 1 && fake.scans == 2 && !fake.endpointChecks);
+    }
+    for (const auto change : {moved, unreadable, reused}) {
+        reset();
+        fake.onConfirm = change;
+        assert(run(Op::BlockProgram) == 1 && !fake.created && fake.errors == 1);
+    }
+    reset();
+    fake.onConfirm = rotated;
+    assert(run(Op::BlockProgram) == 0 && fake.created == 1 && fake.added.path == original.path);
+    reset();
+    fake.onConfirm = moved;
+    assert(run(Op::BlockIp) == 0 && fake.created == 1 && fake.added.path.empty());
+    assert(fake.scans == 1 && fake.endpointChecks == 1);
+    reset();
+    fake.onConfirm = closing;
+    assert(run(Op::BlockIp) == 1 && !fake.created && fake.errors == 1);
+    std::puts("PASS: rule scope, image path, process identity and endpoint changes during confirmation");
     reset();
     fake.row.tcp = false;
     fake.row.state = 0;
@@ -174,6 +299,24 @@ int main() {
     assert(run(Op::BlockProgram) == 0 && fake.added.path == original.path);
     assert(fake.added.address.empty() && !fake.added.port && !fake.added.protocol);
     auto processArgs = fake.args;
+    rejectField(processArgs, 8, L"C:\\Other.exe");
+    rejectField(processArgs, 8, wstring(65, L'0'));
+    rejectField(processArgs, 9, L"65536");
+    rejectField(processArgs, 10, L"");
+    rejectField(processArgs, 10, L"not-an-address");
+    rejectField(processArgs, 11, L"4294967295");
+    for (bool tcp : {false, true}) for (bool v6 : {false, true}) {
+        reset();
+        fake.row.tcp = tcp;
+        fake.row.v6 = v6;
+        fake.row.state = tcp ? 2 : 0;
+        fake.row.local = v6 ? L"fe80::1%12" : L"0.0.0.0";
+        fake.row.localPort = 65535;
+        fake.row.remote.clear();
+        fake.row.remotePort = 0;
+        assert(run(Op::BlockProgram) == 0 && fake.added.path == original.path);
+        assert(fake.added.address.empty() && !fake.added.port && !fake.added.protocol);
+    }
     reset();
     ++fake.row.localPort;
     assert(dispatch(processArgs) == 0 && fake.created == 1);
@@ -186,6 +329,27 @@ int main() {
     reset();
     assert(run(Op::Remove) == 0 && fake.removed == 1);
     const auto removeArgs = fake.args;
+    reset();
+    fake.dialogError = true;
+    assert(dispatch(removeArgs, true) == 1 && fake.errors == 1 && !fake.removed);
+    assert(fake.errorTitle.find(L"Removal incomplete") != wstring::npos);
+    for (int stage : {1, 2}) {
+        for (bool english : {false, true}) {
+            reset();
+            fake.duplicateAt = stage;
+            assert(dispatch(removeArgs, english) == 1 && !fake.removed && fake.errors == 1);
+            assert(fake.confirmations == stage - 1 && fake.lists == stage);
+        }
+        reset();
+        fake.restrictedAt = stage;
+        assert(dispatch(removeArgs) == 1 && !fake.removed && fake.errors == 1);
+        assert(fake.confirmations == stage - 1);
+        reset();
+        fake.restrictedAt = stage;
+        assert(dispatch(removeArgs, true) == 1 && !fake.removed && fake.errors == 1);
+        assert(fake.confirmations == stage - 1 && fake.errorTitle.find(L"Removal incomplete") != wstring::npos);
+        assert(fake.errorBody.find(stage == 1 ? L"additional restrictions" : L"changed") != wstring::npos);
+    }
     reset();
     fake.accept = false;
     assert(dispatch(removeArgs, true) == 2 && !fake.removed && fake.confirmations == 1);

@@ -21,7 +21,14 @@ template<class Row>
 std::vector<Row> snapshot(unsigned count) {
     std::vector<Row> rows;
     rows.reserve(count);
-    std::array<icm::ProcessImage, processes> images;
+    // When the baseline also supports shared process strings, use its own
+    // namespace's image type. Older versions store the two strings directly.
+    const auto makeImages = []<class T>() {
+        if constexpr (requires(T row) { row.image; })
+            return std::array<decltype(T{}.image), processes>{};
+        else return std::array<icm::ProcessImage, processes>{};
+    };
+    auto images = makeImages.template operator()<Row>();
     for (unsigned id = 0; id < processes; ++id) {
         const auto name = L"Browser-" + std::to_wstring(id) + L".exe";
         images[id] = {name, L"C:\\Program Files\\Sample Apps\\" + name};
@@ -68,12 +75,13 @@ auto counts(const auto& v) {
 // 1.0.1 projected both pages and returned row copies. The indexed model in
 // 1.0.4 instead accepts ViewKind as its last argument and builds one page.
 template<class... Args>
-auto previous(baseline::View (*fn)(Args...), const std::vector<baseline::Connection>& rows, bool grouped) {
+auto previous(baseline::View (*fn)(Args...), const std::vector<baseline::Connection>& rows, bool grouped,
+              const std::wstring& query, int sort) {
     if constexpr (sizeof...(Args) == 8) {
         using Kind = std::tuple_element_t<7, std::tuple<Args...>>;
-        return fn(rows, {}, 0, -1, false, 0, {}, grouped ? Kind::Groups : Kind::Rows);
+        return fn(rows, query, 0, sort, false, 0, {}, grouped ? Kind::Groups : Kind::Rows);
     } else {
-        return baseline::project(rows, L"", 0, -1, false);
+        return baseline::project(rows, query, 0, sort, false);
     }
 }
 
@@ -84,9 +92,10 @@ void verify(const baseline::View& old, const std::vector<baseline::Connection>& 
         if constexpr (indexed) return before.at(item);
         else return item;
     };
-    if (counts(old) != counts(now) || old.rows.size() != (indexed && grouped ? 0 : source.size()) ||
-        old.groups.size() != (indexed && !grouped ? 0 : processes) || now.rows.size() != (grouped ? 0 : source.size()) ||
-        now.groups.size() != (grouped ? processes : 0))
+    if (counts(old) != counts(now) || (!grouped && old.rows.size() != now.rows.size()) ||
+        (grouped && old.groups.size() != now.groups.size()) ||
+        (grouped ? !now.rows.empty() : !now.groups.empty()) ||
+        (indexed && (grouped ? !old.rows.empty() : !old.groups.empty())))
         throw std::runtime_error("View counts differ");
     for (std::size_t i = 0; i < now.rows.size(); ++i)
         if (fields(lookup(old.rows[i])) != fields(source.at(now.rows[i])))
@@ -113,11 +122,22 @@ double elapsed(const auto& project) {
 void measure(unsigned count) {
     const auto before = snapshot<baseline::Connection>(count);
     const auto after = snapshot<icm::Connection>(count);
-    for (bool grouped : {false, true}) {
-        const auto old = [&] { return previous(&baseline::project, before, grouped); };
-        const auto kind = grouped ? icm::ViewKind::Groups : icm::ViewKind::Rows;
-        const auto current = [&] { return icm::project(after, L"", 0, -1, false, 0, {}, kind); };
-        verify(old(), before, current(), after, grouped);
+    struct Scenario { const char* name; bool groups; int sort; const wchar_t* search; };
+    const Scenario cases[] = {
+        {"Connections", false, -1, L""}, {"Processes", true, -1, L""},
+        {"Protocol", false, 2, L""}, {"State", false, 5, L""},
+        {"Port", false, -1, L":443"}, {"Address", false, -1, L"203.0.113."},
+        {"NoMatch", false, -1, L"no-such-exe"}
+    };
+    for (const auto& s : cases) {
+        const std::wstring query = s.search;
+        const auto old = [&] { return previous(&baseline::project, before, s.groups, query, s.sort); };
+        const auto kind = s.groups ? icm::ViewKind::Groups : icm::ViewKind::Rows;
+        const auto current = [&] { return icm::project(after, query, 0, s.sort, false, 0, {}, kind); };
+        const auto expected = current();
+        if (query.empty() && (s.groups ? expected.groups.size()!=processes : expected.rows.size()!=after.size()))
+            throw std::runtime_error("Incomplete unfiltered projection");
+        verify(old(), before, expected, after, s.groups);
         std::array<double, samples> a{}, b{};
         for (unsigned i = 0; i < warmups + samples; ++i) {
             double x, y;
@@ -133,7 +153,7 @@ void measure(unsigned count) {
         constexpr unsigned median = samples / 2;
         constexpr unsigned p95 = (samples * 95 + 99) / 100 - 1;
         std::printf("%5u %-11s %10.2f %10.2f %10.2f %10.2f %8.2fx\n",
-                    count, grouped ? "Processes" : "Connections", a[median], b[median],
+                    count, s.name, a[median], b[median],
                     a[p95], b[p95], a[median] / b[median]);
     }
 }
@@ -142,7 +162,7 @@ void measure(unsigned count) {
 int main() try {
     std::printf("MSVC %d x64 /O2, %u PIDs, %u warmups, %u alternating pairs per case\n",
                 _MSC_VER, processes, warmups, samples);
-    std::puts("Default sort, no filter. project() only, microseconds. Ratio = old/new median.");
+    std::puts("project() only, microseconds. Ratio = old/new median.");
     std::puts(" Rows Page           Old p50    New p50    Old p95    New p95    Ratio");
     measure(1000);
     measure(10000);

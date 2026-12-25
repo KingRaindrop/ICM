@@ -134,6 +134,9 @@ void checkSameExecutable() {
     require(SetEvent(stop.get()) && WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "child exit timeout");
     DWORD code{};
     require(GetExitCodeProcess(pi.hProcess, &code) && code == 0, "child failed");
+    // Simulate hiding the window while a job keeps the UI thread alive.
+    // Previously saved rows must survive display cache release and refill.
+    icm::releaseDisplayCache();
     const auto after = icm::scanForDisplay(error);
     require(error.empty() && std::none_of(after.begin(), after.end(), [&](const icm::Connection& c) {
         return c.pid == pi.dwProcessId;

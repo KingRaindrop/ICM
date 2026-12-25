@@ -158,6 +158,7 @@ Source: "Guide.html"; DestDir: "{app}"; Components: guide; Flags: ignoreversion 
 [INI]
 Filename: "{app}\ICM.test.ini"; Section: "State"; Key: "CoreSHA256"; String: "{#ProgramHash}"; Flags: uninsdeleteentry
 Filename: "{app}\ICM.test.ini"; Section: "State"; Key: "Version"; String: "{#AppVersion}"; Flags: uninsdeleteentry
+Filename: "{app}\ICM.test.ini"; Section: "State"; Key: "Components"; String: "{code:SelectedComponents}"; Flags: uninsdeleteentry
 Filename: "{app}\ICM.test.ini"; Section: "State"; Key: "GuideSHA256"; String: "{#GuideHash}"; Components: guide; Flags: uninsdeleteentry
 [UninstallDelete]
 Type: files; Name: "{app}\ICM.test.ini"

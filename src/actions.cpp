@@ -5,10 +5,11 @@
 #include <objbase.h>
 #include <shellapi.h>
 
-#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace icm {
 namespace {
@@ -47,6 +48,11 @@ bool addressToken(const wstring& value) {
            value.find_first_not_of(L"0123456789.:ABCDEFabcdef%") == wstring::npos;
 }
 
+bool validEndpointTokens(const Connection& c) {
+    return c.localPort <= 65535 && c.remotePort <= 65535 &&
+           addressToken(c.local) && (c.remote.empty() || addressToken(c.remote));
+}
+
 bool elevated() {
     HANDLE raw{};
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) return false;
@@ -80,6 +86,9 @@ wstring readConnection(wchar_t** args, Connection& result, bool processOnly) {
     key.v6 = v6 != 0;
     key.local = args[5];
     if (wstring_view(args[7]) != L"-") key.remote = args[7];
+    // A program-wide request may outlive its socket, but must still use
+    // the launcher's wire format, including '-' for an absent peer.
+    if (!*args[7] || !validEndpointTokens(key)) return invalid;
     wstring error;
     for (const auto& c : scan(error)) {
         if (c.pid != key.pid || c.birth != key.birth) continue;
@@ -138,14 +147,20 @@ wstring ruleDetails(const Rule& rule) {
     return text;
 }
 
-bool confirm(const wstring& details) {
-    return MessageBoxW(nullptr, details.c_str(), L"ICM · 确认网络操作",
-                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES;
+int fail(const wstring& error, bool english = false) {
+    MessageBoxW(nullptr, error.c_str(), english ? L"ICM · Removal incomplete" : L"ICM · 操作未完成",
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    return 1;
 }
 
-int fail(const wstring& error) {
-    MessageBoxW(nullptr, error.c_str(), L"ICM · 操作未完成", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
-    return 1;
+// Return the helper exit code for a failure or refusal. Only IDYES proceeds.
+int confirmation(const wstring& details, bool english = false) {
+    const int answer = MessageBoxW(nullptr, details.c_str(),
+        english ? L"ICM · Confirm removal" : L"ICM · 确认网络操作",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+    if (!answer) return fail(english ? L"Could not display the confirmation dialog."
+                                    : L"无法显示确认窗口，未执行操作。", english);
+    return answer == IDYES ? 0 : 2;
 }
 
 int finish(const wstring& error) {
@@ -153,13 +168,30 @@ int finish(const wstring& error) {
 }
 
 int removeConfirmed(const wstring& id, bool english) {
-    if (!validGuid(id)) return fail(invalid);
+    auto report = [english](const wstring& zh, const wchar_t* en) {
+        return fail(english ? en : zh, english);
+    };
+    constexpr auto changed = L"The rule has changed or is no longer available. Refresh the list and try again.";
+    constexpr auto readFailed = L"Could not read the firewall rules. Check access and try again.";
+    if (!validGuid(id)) return report(invalid, L"Invalid firewall rule ID.");
     wstring error;
     auto rules = listRules(error);
-    if (!error.empty()) return fail(error);
-    auto match = [&](const Rule& r) { return r.id == id; };
-    auto rule = std::find_if(rules.begin(), rules.end(), match);
-    if (rule == rules.end()) return fail(missing);
+    if (!error.empty()) return report(error, readFailed);
+    // Never let enumeration order choose between copies of the same ID,
+    // even when the duplicate only exists in one of the two snapshots.
+    auto uniqueRule = [&](const std::vector<Rule>& snapshot) -> const Rule* {
+        const Rule* found = nullptr;
+        for (const auto& item : snapshot) {
+            if (item.id != id) continue;
+            if (found) return nullptr;
+            found = &item;
+        }
+        return found;
+    };
+    const auto* rule = uniqueRule(rules);
+    if (!rule) return report(missing, changed);
+    if (rule->customScope) return report(L"此规则有额外限制，请在 Windows 防火墙中检查。",
+        L"This rule has additional restrictions. Review it in Windows Firewall.");
     if (english) {
         wstring message = L"Remove this outbound firewall block?\n\nProgram    ";
         message += rule->path.empty() ? L"All programs" : rule->path;
@@ -169,34 +201,45 @@ int removeConfirmed(const wstring& id, bool english) {
         message += rule->port ? (rule->protocol == 6 ? L"TCP " : L"UDP ") + to_wstring(rule->port)
                               : wstring(L"All protocols and ports");
         message += L"\nID    " + id + L"\n\nOther firewall rules remain in effect.";
-        if (MessageBoxW(nullptr, message.c_str(), L"ICM · Confirm removal",
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES) return 2;
-    } else if (!confirm(L"解除以下 Windows 防火墙出站拦截规则？\n\n" + ruleDetails(*rule)
-        + L"\n规则编号　" + id + L"\n\n删除后，该规则将不再阻止联网。其他防火墙规则仍然生效。")) return 2;
+        if (int code = confirmation(message, true)) return code;
+    } else if (int code = confirmation(L"解除以下 Windows 防火墙出站拦截规则？\n\n" + ruleDetails(*rule)
+        + L"\n规则编号　" + id + L"\n\n删除后，该规则将不再阻止联网。其他防火墙规则仍然生效。")) return code;
     auto current = listRules(error);
-    if (!error.empty()) return fail(error);
-    auto check = std::find_if(current.begin(), current.end(), match);
-    if (check == current.end() || rule->path != check->path || rule->address != check->address ||
-        rule->port != check->port || rule->protocol != check->protocol || rule->enabled != check->enabled)
-        return fail(missing);
-    return finish(removeRule(id));
+    if (!error.empty()) return report(error, readFailed);
+    const auto* check = uniqueRule(current);
+    if (!check || *rule != *check) return report(missing, changed);
+    error = removeRule(id, rule);
+    return error.empty() ? 0 : report(error, L"Could not remove the rule. Refresh the list and check Windows Firewall.");
 }
 
-int pauseConfirmed(const Connection& c, wchar_t** args) {
+struct PauseRequest {
     unsigned pid{};
     unsigned long long birth{};
-    const wstring guid = args[2];
-    if (!parse(args[0], pid) || !pid || !parse(args[1], birth) || !birth || !validGuid(guid))
-        return fail(invalid);
+    wstring guid;
+
+    bool read(wchar_t** args) {
+        guid = args[2];
+        return parse(args[0], pid) && pid > 4 &&
+               parse(args[1], birth) && birth && validGuid(guid);
+    }
+};
+
+int pauseConfirmed(const Connection& c, wchar_t** args) {
+    // This entry point can also be called directly by the live test helper.
+    PauseRequest request;
+    if (!request.read(args)) return fail(invalid);
+    constexpr auto unavailable = L"无法核验进程或建立恢复通道，未进行临时阻断。";
     constexpr auto access = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-    Handle parent(OpenProcess(access, FALSE, pid), CloseHandle);
+    Handle parent(OpenProcess(access, FALSE, request.pid), CloseHandle);
     Handle target(OpenProcess(access, FALSE, c.pid), CloseHandle);
-    Handle stop(OpenEventW(SYNCHRONIZE, FALSE, eventName(guid, false).c_str()), CloseHandle);
-    Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName(guid, true).c_str()), CloseHandle);
-    if (processBirth(parent.get()) != birth || processBirth(target.get()) != c.birth || !stop || !ready)
-        return fail(L"无法核验进程或建立恢复通道，未进行临时阻断。");
+    Handle stop(OpenEventW(SYNCHRONIZE, FALSE, eventName(request.guid, false).c_str()), CloseHandle);
+    Handle ready(OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName(request.guid, true).c_str()), CloseHandle);
+    if (processBirth(parent.get()) != request.birth || processBirth(target.get()) != c.birth || !stop || !ready)
+        return fail(unavailable);
     HANDLE signals[]{stop.get(), parent.get(), target.get()};
-    if (WaitForMultipleObjects(3, signals, FALSE, 0) != WAIT_TIMEOUT) return 2;
+    const auto status = WaitForMultipleObjects(3, signals, FALSE, 0);
+    if (status == WAIT_FAILED) return fail(unavailable);
+    if (status != WAIT_TIMEOUT) return 2;
     wstring error;
     {
         PauseFilter filter;
@@ -222,7 +265,7 @@ wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& rule
     } else {
         Rule rule;
         if (auto error = validateAction(op, c, rule); !error.empty()) return error;
-        if (!addressToken(c.local) || (!c.remote.empty() && !addressToken(c.remote))) return invalid;
+        if (!validEndpointTokens(c)) return invalid;
         args += L" " + to_wstring(c.pid) + L" " + to_wstring(c.birth) +
             L" " + to_wstring(c.tcp) + L" " + to_wstring(c.v6) +
             L" " + to_wstring(c.state) + L" " + c.local + L" " + to_wstring(c.localPort) +
@@ -251,12 +294,16 @@ wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& rule
     launch.lpFile = exe.c_str();
     launch.lpParameters = args.c_str();
     launch.nShow = SW_SHOWNORMAL;
+    // The shell can dispatch window messages while elevation is pending.
+    // Copy the submitted row before the selection can change or handles
+    // are released into the job.
+    Connection submitted = c;
     if (!ShellExecuteExW(&launch) || !launch.hProcess) {
         DWORD code = GetLastError();
         if (code == ERROR_CANCELLED) return L"已取消管理员授权。";
         return L"无法以管理员身份启动 ICM（" + to_wstring(code) + L"）。";
     }
-    job = {launch.hProcess, stop.release(), ready.release(), op, c};
+    job = {launch.hProcess, stop.release(), ready.release(), op, std::move(submitted)};
     return {};
 }
 
@@ -269,6 +316,7 @@ int manage(int argc, wchar_t** argv, bool english) {
     if (op == Op::Remove) return argc == 4 ? removeConfirmed(argv[3], english) : fail(invalid);
     if (argc != (op == Op::Pause ? 15 : 12)) return fail(invalid);
 
+    if (op == Op::Pause && !PauseRequest{}.read(argv + 12)) return fail(invalid);
     Connection c;
     Rule rule;
     if (auto error = readConnection(argv + 3, c, op == Op::BlockProgram); !error.empty()) return fail(error);
@@ -278,22 +326,22 @@ int manage(int argc, wchar_t** argv, bool english) {
         const auto detail = process + L"\n本地　" + endpoint(c.local, c.localPort, c.v6)
             + L"\n远程　" + endpoint(c.remote, c.remotePort, c.v6);
         if (op == Op::Terminate) {
-            if (!confirm(L"立即终止这条 TCP 连接？\n\n" + detail +
-                L"\n\n正在传输的数据可能丢失。程序会继续运行，并可重新连接。")) return 2;
+            if (int code = confirmation(L"立即终止这条 TCP 连接？\n\n" + detail +
+                L"\n\n正在传输的数据可能丢失。程序会继续运行，并可重新连接。")) return code;
             return finish(terminateTcp(c));
         }
-        if (!confirm(L"双向阻断这条 TCP 连接 60 秒？\n\n" + detail +
-            L"\n\n可提前恢复。连接可能超时断开，期间复用同一对地址和端口的通信也会受影响。")) return 2;
+        if (int code = confirmation(L"双向阻断这条 TCP 连接 60 秒？\n\n" + detail +
+            L"\n\n可提前恢复。连接可能超时断开，期间复用同一对地址和端口的通信也会受影响。")) return code;
         return pauseConfirmed(c, argv + 12);
     }
-    if (!confirm(L"添加持久的 Windows 防火墙出站拦截规则？\n\n" + ruleDetails(rule)
+    if (int code = confirmation(L"添加持久的 Windows 防火墙出站拦截规则？\n\n" + ruleDetails(rule)
         + L"\n\n此范围内的其他连接也可能受影响。该规则在退出 ICM 或重启后仍有效，"
-          L"可在拦截规则中解除。不会主动终止当前连接。")) return 2;
-    if (op == Op::BlockProgram) {
-        // Short-lived sockets can rotate while the confirmation is displayed.
-        // The program path and process identity must still match.
+          L"可在拦截规则中解除。不会主动终止当前连接。")) return code;
+    if (op == Op::BlockProgram || op == Op::BlockTarget) {
+        // Verify the confirmed path and process in the same fresh snapshot.
+        // Only a program-wide rule may tolerate a different socket.
         Connection now;
-        if (!readConnection(argv + 3, now, true).empty() || now.path() != rule.path)
+        if (!readConnection(argv + 3, now, op == Op::BlockProgram).empty() || now.path() != rule.path)
             return fail(stale);
     } else if (!isCurrent(c)) return fail(stale);
     return finish(addRule(rule));

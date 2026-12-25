@@ -71,7 +71,8 @@ function Assert-NoInstall {
         Assert-ReleaseTest (!(Test-Path -LiteralPath $entry)) "Existing ICM data or uninstall residue: $entry"
     }
 }
-function Invoke-ReleaseStep([string]$Stage, [string]$File, [string]$Digest, [string]$Options = '', [switch]$Reject) {
+function Invoke-ReleaseStep([string]$Stage, [string]$File, [string]$Digest, [string]$Options = '',
+                            [switch]$Reject, [string]$ExpectedConflict = '') {
     Assert-LocalPath $run
     Assert-LocalPath $scratch
     if (Test-Path -LiteralPath $app) { Assert-LocalPath $app }
@@ -87,7 +88,12 @@ function Invoke-ReleaseStep([string]$Stage, [string]$File, [string]$Digest, [str
         $proc = Start-Process -FilePath $File -ArgumentList $flags -WorkingDirectory $run -WindowStyle Hidden -Wait -PassThru
         try { $code = $proc.ExitCode } finally { $proc.Dispose() }
     } finally { $env:TEMP, $env:TMP = $prior }
-    if ($Reject) {
+    if ($ExpectedConflict) {
+        $blockedExit = if ($File -eq $remover) { 1 } else { 7 }
+        Assert-ReleaseTest ($code -eq $blockedExit -and
+            (Select-String -LiteralPath $log -SimpleMatch $ExpectedConflict -Quiet)) "Unexpected conflict result, exit $code. See $log"
+    }
+    elseif ($Reject) {
         Assert-ReleaseTest ($code -in 1,2 -and
             (Select-String -LiteralPath $log -SimpleMatch 'A newer version of ICM is installed' -Quiet)) "Unexpected refusal, exit $code. See $log"
     }
@@ -190,11 +196,37 @@ function Test-ReleaseInstall([string]$App) {
             # Damage only this exact signed test copy, never write through links.
             Assert-ReleaseTest ((Get-ReleaseHash $exe) -eq $appDigest) 'Unexpected EXE before repair'
             [IO.File]::Delete($exe)
+            if ([version]$newVersion -ge [version]'1.0.6') {
+                # Never execute this replacement. Only delete the exact bytes we created.
+                $stream = [IO.File]::Open($exe, [IO.FileMode]::CreateNew)
+                try { $stream.Write([Text.Encoding]::ASCII.GetBytes($token), 0, $token.Length) } finally { $stream.Dispose() }
+                try {
+                    Invoke-ReleaseStep '03-replaced-image' $Current $CurrentSha256 -ExpectedConflict 'ICM core content differs'
+                    Assert-ReleaseTest ((Get-ReleaseHash $exe) -eq (Get-ReleaseHash $marker)) 'Repair overwrote the replacement'
+                    Assert-RemovalRecord
+                    Assert-Markers
+                } finally {
+                    if ((Test-Path -LiteralPath $exe) -and (Get-ReleaseHash $exe) -eq (Get-ReleaseHash $marker)) {
+                        [IO.File]::Delete($exe)
+                    }
+                }
+                Write-Host 'PASS  Repair refused to overwrite an unrelated nonempty ICM.exe'
+            }
             [IO.File]::Open($exe, [IO.FileMode]::CreateNew).Dispose()
             Invoke-ReleaseStep '04-repair' $Current $CurrentSha256
             Assert-InstalledRelease $newVersion -WithPrefs
             Write-Host 'PASS  Repair restored the exact signed bytes, choices and preferences'
             Test-InstalledTray
+            if ([version]$newVersion -ge [version]'1.0.6') {
+                $guide = Join-Path $app 'Guide.html'
+                Assert-ReleaseTest ((Get-ReleaseHash $guide) -eq $guideDigest) 'Unexpected guide before lock test'
+                $held = [IO.File]::Open($guide,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+                try {
+                    Invoke-ReleaseStep '04-blocked-remove' $remover $state.RemovalDigest -ExpectedConflict 'ICM file unavailable:'
+                } finally { $held.Dispose() }
+                Assert-InstalledRelease $newVersion -WithPrefs
+                Write-Host 'PASS  Locked guide stopped uninstall without losing settings or uninstaller. Retrying after release'
+            }
         } else {
             Invoke-ReleaseStep '06-fresh' $Current $CurrentSha256
             Assert-InstalledRelease $newVersion

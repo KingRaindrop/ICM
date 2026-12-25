@@ -35,9 +35,8 @@ struct FrameCheck {
                                                      reinterpret_cast<BYTE*>(dest.data())));
         };
         auto hits=ui.hits;
-        if(!ui.canPatch() || !pixels(patched))return false;
-        ui.render();
-        if(!ui.g.end() || !pixels(full) || hits.size()!=ui.hits.size())return false;
+        if(!ui.canPatch(true) || !pixels(patched))return false;
+        if(!ui.render() || !ui.g.end() || !pixels(full) || hits.size()!=ui.hits.size())return false;
         for(size_t i=0;i<hits.size();++i)
             if(hits[i].id!=ui.hits[i].id || memcmp(&hits[i].region,&ui.hits[i].region,sizeof(Box)))return false;
         for(size_t i=0;i<full.size();++i)if((patched[i]^full[i])&0xffffff){
@@ -55,8 +54,17 @@ static bool patchTest(const std::vector<Connection>& sample,float scale,Page pag
     ui.page=page;ui.darkMode=compact;ui.t=palette(5,compact);
     ui.source=sample;ui.rebuild();ui.lastUpdate=L"10:24:18";
     if(!ui.g.offscreen(width,height,96*scale))return false;
-    ui.render();
-    if(!ui.g.end() || !ui.canPatch())return false;
+    // Force the first brush allocation to fail. No draw may start, and the
+    // retained target must be discarded before the retry.
+    ui.g.failNextBrush=true;
+    if(ui.render() || ui.g.drawStarts || ui.g.canPatch())return false;
+    if(!ui.g.offscreen(width,height,96*scale))return false;
+    // Text formats are created after BeginDraw. Direct2D can report success
+    // even though DirectWrite skipped a label. Reject the incomplete frame.
+    ui.g.failNextFormat=true;
+    if(!ui.render() || ui.g.end() || ui.g.failNextFormat || ui.g.canPatch())return false;
+    if(!ui.g.offscreen(width,height,96*scale))return false;
+    if(!ui.render() || !ui.g.end() || !ui.canPatch())return false;
     FrameCheck frame;
     int step=0;
     auto verify=[&](){
@@ -76,6 +84,53 @@ static bool patchTest(const std::vector<Connection>& sample,float scale,Page pag
     ui.lastUpdate=L"11:46:02";
     ui.updateSnapshot(ui.source,true);
     if(!verify())return false;
+    // A focused row, page control, search field or tab must survive a timer
+    // tick with the same pixels and hit areas as a full render.
+    for(int id:{int(Row),int(Next),int(Search),Nav+int(page)}){
+        ui.focus=id;
+        if(!ui.render() || !ui.g.end() || ui.canPatch() || !ui.canPatch(true))return false;
+        if(std::none_of(ui.hits.begin(),ui.hits.end(),[&](const Hit& hit){return hit.id==id;}))return false;
+        ui.lastUpdate=ui.lastUpdate==L"11:46:02"?L"11:46:04":L"11:46:02";
+        const auto starts=ui.g.drawStarts;
+        ui.updateSnapshot(ui.source,true);
+        if(ui.g.drawStarts!=starts+1 || ui.focus!=id || !verify())return false;
+        // Replacing the selected process invalidates its focus. Changes in
+        // neighbours or outside the viewport keep the selected identity.
+        for(int pos:{0,1,ui.capacity-1,ui.count()-1}){
+            if(ui.focus!=id){
+                ui.focus=id;
+                if(!ui.render() || !ui.g.end())return false;
+            }
+            auto data=ui.source;
+            const auto index=page==Connections?ui.view.rows.at(pos):ui.view.groups.at(pos).first;
+            data[index].localPort+=1;
+            data[index].birth+=1;
+            const auto draws=ui.g.drawStarts;
+            ui.updateSnapshot(std::move(data),true);
+            const int expected=(id==Row && pos==0)?Nil:id;
+            if(ui.g.drawStarts!=draws+1 || ui.focus!=expected || !verify())return false;
+        }
+    }
+    ui.focus=Nil;
+    if(page==Connections){
+        ui.processFilter=ui.source.front();
+        ui.rebuild();
+        for(int id:{int(Nil),int(ResetPid),int(Row)}){
+            ui.focus=id;
+            if(!ui.render() || !ui.g.end())return false;
+            const auto starts=ui.g.drawStarts;
+            ui.lastUpdate=L"11:46:06";
+            ui.updateSnapshot(ui.source,true);
+            if(ui.g.drawStarts!=starts || ui.focus!=id || !verify())return false;
+            auto other=ui.source;
+            for(auto& item:other)if(item.pid!=ui.processFilter.pid)++item.birth;
+            const auto afterComparison=ui.g.drawStarts;
+            ui.updateSnapshot(std::move(other),true);
+            if(ui.g.drawStarts!=afterComparison || ui.focus!=id || !verify())return false;
+        }
+        ui.focus=Nil;ui.processFilter={};ui.rebuild();
+    }
+    if(!ui.render() || !ui.g.end())return false;
     for(int id:{int(Row),Row+1,Row+ui.capacity-1,int(Nil)}){
         ui.setHover(id);
         if(!verify())return false;
@@ -178,8 +233,7 @@ void exercise(Progress& p,Window& ui,FrameCheck& frame,const wstring& exe){
         ++p.targets;p.scales|=1u<<level;
     }
     auto paint=[&](){
-        ui.render();
-        if(!ui.g.end())throw "render";
+        if(!ui.render() || !ui.g.end())throw "render";
     };
 
     const int accent=int(n/2%accents.size());
@@ -295,8 +349,7 @@ int preview(){
     Window ui;
     auto draw=[&](const wchar_t* filename){
         if(!ui.g.offscreen(UINT(ui.w),UINT(ui.h)))return false;
-        ui.render();
-        return ui.g.end() && ui.g.save(filename);
+        return ui.render() && ui.g.end() && ui.g.save(filename);
     };
     const wchar_t* names[]={L"browser.exe",L"calendar.exe",L"cloudsync.exe",L"devtools.exe",L"editor.exe",
                             L"meeting.exe",L"notes.exe",L"office.exe",L"player.exe",L"terminal.exe"};
@@ -342,8 +395,7 @@ int preview(){
             auto t=ui.t;
             if(contrast(t.onPrimary,t.primary)<4.5 || contrast(t.onSelected,t.selected)<4.5 ||
                 contrast(t.primary,t.surface)<4.5 || contrast(t.muted,t.bg)<4.5)return 10+i;
-            ui.render();
-            if(!ui.g.end())return 2;
+            if(!ui.render() || !ui.g.end())return 2;
             bool found[16]{};
             for(const auto& hit:ui.hits) if(hit.id>=Swatch && hit.id<Swatch+16){
                 auto r=hit.region;
@@ -356,11 +408,25 @@ int preview(){
         }
     }
     if(!ui.g.offscreen(64,64))return 5;
-    ui.g.begin(0xffffff);
+    if(!ui.g.begin(0xffffff))return 7;
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    // A transient allocation failure uses the same fallback for the whole
+    // frame, then retries on the next full redraw without losing the target.
+    ui.g.failNextIcon=true;
+    if(ui.g.appIcon(exe,box(0,0,32,32)) || ui.g.failNextIcon ||
+       ui.g.appIcon(exe,box(32,0,32,32)) || !ui.g.end())return 48;
+    if(!ui.g.beginUpdate() || ui.g.appIcon(exe,box(0,0,32,32)) || !ui.g.end())return 49;
+    if(!ui.g.begin(0xffffff))return 7;
     if(!ui.g.appIcon(exe,box(0,0,32,32)))return 6;
     if(!ui.g.end())return 7;
+    if(!ui.g.offscreen(64,64))return 5;
+    for(int attempt=0;attempt<3;++attempt){
+        ui.g.failNextIcon=true;
+        if(!ui.g.begin(0xffffff) || ui.g.appIcon(exe,box(0,0,32,32)) ||
+           !ui.g.end() || ui.g.failNextIcon!=(attempt==2))return 50;
+    }
+    ui.g.failNextIcon=false;
     ui.page=Connections;
     ui.darkMode=false;ui.accent=3;ui.t=palette(ui.accent,ui.darkMode);
     ui.chosen=ui.source[ui.view.rows[0]];ui.detail=true;
@@ -374,7 +440,9 @@ int preview(){
     ui.page=Rules;
     ui.error=L"没有权限访问防火墙规则，请检查管理员权限及系统策略。";
     if(!draw(L"build\\rules.png"))return 1;
-    for(float s:{1.f,1.25f,1.5f,1.75f,2.f})
+    // Include the constrained 410-pixel client height where a one-DIP gap
+    // formerly left a clipped hover highlight on the first table row.
+    for(float s:{410.f/520.f,1.f,1.25f,1.5f,1.75f,2.f})
         for(auto p:{Connections,Processes})
             for(bool compactMode:{false,true})
                 if(!patchTest(ui.source,s,p,compactMode))return 42;

@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <cstdlib>
+#include <optional>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -10,9 +12,25 @@ namespace icm {
 namespace {
 using std::wstring;
 
+void formatEndpoint(wstring& out, const wstring& address, unsigned port, bool v6) {
+    if (address.empty()) {
+        out = L"—";
+        return;
+    }
+    out.clear();
+    if (v6) out += L'[';
+    out += address;
+    if (v6) out += L']';
+    out += L':';
+    wchar_t digits[16];
+    _ultow_s(port, digits, 10);
+    out += digits;
+}
+
 wstring endpoint(const wstring& address, unsigned port, bool v6) {
-    if (address.empty()) return L"—";
-    return (v6 ? L"[" + address + L"]" : address) + L":" + std::to_wstring(port);
+    wstring text;
+    formatEndpoint(text, address, port, v6);
+    return text;
 }
 
 bool established(const Connection& c) { return c.tcp && c.state == 5; }
@@ -28,15 +46,48 @@ bool accepts(const Connection& c, int filter) {
     }
 }
 
-bool matches(const Connection& c, const wstring& query) {
+struct SearchScratch {
+    wstring endpoint;
+    const wstring* lastPath{};
+    bool lastHit{};
+    std::optional<std::unordered_map<const wstring*, bool>> interleaved;
+
+    // Each shared string is immutable for the life of this projection.
+    // Remember adjacent matches without allocation. Only add a table when
+    // a PID recurs after a different long path, never for one-off processes.
+    bool matchesLongPath(const wstring& path, bool repeatedPid, const auto& contains) {
+        if (lastPath == &path) return lastHit;
+        if (lastPath && repeatedPid) {
+            if (!interleaved) interleaved.emplace();
+            auto [entry, inserted] = interleaved->try_emplace(&path);
+            if (inserted) entry->second = contains(path);
+            lastHit = entry->second;
+        } else {
+            lastHit = contains(path);
+        }
+        lastPath = &path;
+        return lastHit;
+    }
+};
+
+bool matches(const Connection& c, const wstring& query, bool repeatedPid, SearchScratch& scratch) {
     if (query.empty()) return true;
     auto contains = [&](const wstring& text) {
         return text.size() >= query.size() && FindStringOrdinal(FIND_FROMSTART,
             text.c_str(), static_cast<int>(text.size()), query.c_str(),
             static_cast<int>(query.size()), TRUE) >= 0;
     };
-    return contains(c.name()) || contains(c.path()) || contains(std::to_wstring(c.pid))
-        || contains(localText(c)) || (!c.remote.empty() && contains(remoteText(c)));
+    if (contains(c.name())) return true;
+    const auto& path = c.path();
+    if (path.size() < MAX_PATH) {
+        if (contains(path)) return true;
+    } else if (path.size() >= query.size() && scratch.matchesLongPath(path, repeatedPid, contains)) return true;
+    if (contains(std::to_wstring(c.pid))) return true;
+    formatEndpoint(scratch.endpoint, c.local, c.localPort, c.v6);
+    if (contains(scratch.endpoint)) return true;
+    if (c.remote.empty()) return false;
+    formatEndpoint(scratch.endpoint, c.remote, c.remotePort, c.v6);
+    return contains(scratch.endpoint);
 }
 
 unsigned char priority(const Connection& c) {
@@ -96,38 +147,45 @@ View project(const std::vector<Connection>& source, const wstring& query,
         view.listen += listening(c);
         view.udp += !c.tcp;
     };
-    const auto hit = [&](const Connection& c) {
-        return onlyPath.empty() ? matches(c, query) :
+    // No search result or borrowed image reference survives a projection.
+    SearchScratch scratch;
+    const auto hit = [&](const Connection& c, bool repeatedPid) {
+        return onlyPath.empty() ? matches(c, query, repeatedPid, scratch) :
             CompareStringOrdinal(onlyPath.c_str(), -1, c.path().c_str(), -1, TRUE) == CSTR_EQUAL;
     };
 
     if (kind == ViewKind::Rows) {
         std::unordered_set<unsigned> pids;
         view.rows.reserve(source.size());
-        // Default sorting otherwise checks the same remote address for
-        // loopback on every comparison. Only retain ranks while sorting.
+        // Protocol and state have many ties. Cache the default tie-breaker
+        // only for these columns and the default view.
+        const bool cacheRank = sort < 0 || sort == 2 || sort == 5;
         std::vector<unsigned char> ranks;
-        if (sort < 0) ranks.resize(source.size());
+        if (cacheRank) ranks.resize(source.size());
         for (std::size_t i = 0; i < source.size(); ++i) {
             const auto& c = source[i];
             tally(c);
-            if (c.pid) pids.insert(c.pid);
-            if ((!onlyPid || c.pid == onlyPid) && accepts(c, filter) && hit(c)) {
-                if (sort < 0) ranks[i] = priority(c);
+            const bool repeatedPid = c.pid && !pids.insert(c.pid).second;
+            if ((!onlyPid || c.pid == onlyPid) && accepts(c, filter) && hit(c, repeatedPid)) {
+                if (cacheRank) ranks[i] = priority(c);
                 view.rows.push_back(i);
             }
         }
         view.processes = static_cast<unsigned>(pids.size());
-        std::sort(view.rows.begin(), view.rows.end(), [&](std::size_t lhs, std::size_t rhs) {
-            const auto& a = source[lhs];
-            const auto& b = source[rhs];
-            if (sort < 0) {
-                if (ranks[lhs] != ranks[rhs]) return ranks[lhs] < ranks[rhs];
-                return withinPriority(a, b);
-            }
-            if (int delta = compareColumn(a, b, sort)) return descending ? delta > 0 : delta < 0;
-            return defaultOrder(a, b, sort == 0);
-        });
+        const auto ranked = [&](std::size_t lhs, std::size_t rhs) {
+            if (ranks[lhs] != ranks[rhs]) return ranks[lhs] < ranks[rhs];
+            return withinPriority(source[lhs], source[rhs]);
+        };
+        if (sort < 0) {
+            std::sort(view.rows.begin(), view.rows.end(), ranked);
+        } else {
+            std::sort(view.rows.begin(), view.rows.end(), [&](std::size_t lhs, std::size_t rhs) {
+                const auto& a = source[lhs];
+                const auto& b = source[rhs];
+                if (int delta = compareColumn(a, b, sort)) return descending ? delta > 0 : delta < 0;
+                return cacheRank ? ranked(lhs, rhs) : defaultOrder(a, b, sort == 0);
+            });
+        }
         return view;
     }
 
@@ -142,8 +200,8 @@ View project(const std::vector<Connection>& source, const wstring& query,
         if (!c.pid) continue;
         auto& bucket = buckets[c.pid];
         // The representative and counts always cover the entire process.
-        if (!bucket.matched) bucket.matched = hit(c);
         auto& g = bucket.group;
+        if (!bucket.matched) bucket.matched = hit(c, g.total != 0);
         if (!g.total || defaultOrder(c, source[g.first])) g.first = i;
         ++g.total;
         g.tcp += c.tcp;

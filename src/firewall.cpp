@@ -60,7 +60,9 @@ struct Firewall {
     Firewall() {
         check(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER,
                                IID_PPV_ARGS(&policy)));
+        if (!policy) throw E_UNEXPECTED;
         check(policy->get_Rules(&rules));
+        if (!rules) throw E_UNEXPECTED;
     }
 };
 
@@ -112,17 +114,24 @@ void forEachRule(INetFwRules* rules, Visitor visit) {
     ComPtr<IUnknown> entries;
     ComPtr<IEnumVARIANT> it;
     check(rules->get__NewEnum(&entries));
+    if (!entries) throw E_UNEXPECTED;
     check(entries.As(&it));
+    if (!it) throw E_UNEXPECTED;
     for (;;) {
         VARIANT item{};
-        HRESULT hr = it->Next(1, &item, nullptr);
-        if (hr == S_FALSE) break;
-        check(hr);
+        ULONG fetched{};
+        HRESULT hr = it->Next(1, &item, &fetched);
+        if (hr == S_FALSE && !fetched && item.vt == VT_EMPTY) break;
+        // A partial result can own a dispatch reference even on failure.
+        // Never mistake an inconsistent count or item for a complete list.
         ComPtr<INetFwRule> rule;
-        hr = (item.vt == VT_DISPATCH && item.pdispVal)
-            ? item.pdispVal->QueryInterface(IID_PPV_ARGS(&rule)) : E_UNEXPECTED;
+        if (SUCCEEDED(hr)) {
+            hr = (hr == S_OK && fetched == 1 && item.vt == VT_DISPATCH && item.pdispVal)
+                ? item.pdispVal->QueryInterface(IID_PPV_ARGS(&rule)) : E_UNEXPECTED;
+        }
         VariantClear(&item);
         check(hr);
+        if (!rule) throw E_UNEXPECTED;
         Text name;
         check(rule->get_Name(&name.value));
         visit(rule.Get(), name.str());
@@ -130,14 +139,20 @@ void forEachRule(INetFwRules* rules, Visitor visit) {
 }
 
 bool isOurs(INetFwRule* rule, const wstring& id) {
+    if (!validId(id)) return false;
+    // Stop on a definite mismatch. A failed read of a candidate, however,
+    // must not look like an absent rule to the list or duplicate check.
     Text grouping, description;
-    NET_FW_ACTION action{};
+    check(rule->get_Grouping(&grouping.value));
+    if (grouping.str() != group) return false;
+    check(rule->get_Description(&description.value));
+    if (description.str() != marker + id) return false;
+    NET_FW_ACTION action = NET_FW_ACTION_MAX; // Zero would imply BLOCK even without a value.
+    check(rule->get_Action(&action));
+    if (action != NET_FW_ACTION_BLOCK) return false;
     NET_FW_RULE_DIRECTION direction{};
-    return validId(id) &&
-           SUCCEEDED(rule->get_Grouping(&grouping.value)) && grouping.str() == group &&
-           SUCCEEDED(rule->get_Description(&description.value)) && description.str() == marker + id &&
-           SUCCEEDED(rule->get_Action(&action)) && action == NET_FW_ACTION_BLOCK &&
-           SUCCEEDED(rule->get_Direction(&direction)) && direction == NET_FW_RULE_DIR_OUT;
+    check(rule->get_Direction(&direction));
+    return direction == NET_FW_RULE_DIR_OUT;
 }
 
 } // namespace
@@ -152,6 +167,7 @@ ComPtr<INetFwRule> draftRule(const Rule& r) {
     const wstring id(guidText);
     ComPtr<INetFwRule> rule;
     check(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rule)));
+    if (!rule) throw E_UNEXPECTED;
     check(rule->put_Name(Text((prefix + id).c_str()).value));
     check(rule->put_Grouping(Text(group).value));
     check(rule->put_Description(Text((marker + id).c_str()).value));
@@ -166,6 +182,45 @@ ComPtr<INetFwRule> draftRule(const Rule& r) {
     }
     check(rule->put_Enabled(VARIANT_TRUE));
     return rule;
+}
+
+// ICM writes all profiles and no local, service, interface or identity restrictions.
+// Keep externally narrowed rules visible, but never treat an incomplete
+// description as a matching block or as authorization to remove the rule.
+bool customScope(INetFwRule* rule, long protocol) {
+    long profiles{};
+    constexpr long allProfiles = NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_PUBLIC;
+    if (FAILED(rule->get_Profiles(&profiles)) ||
+        (profiles != NET_FW_PROFILE2_ALL && profiles != allProfiles)) return true;
+    Text addresses, ports, service, types;
+    if (FAILED(rule->get_LocalAddresses(&addresses.value)) || addresses.str() != L"*") return true;
+    if ((protocol == NET_FW_IP_PROTOCOL_TCP || protocol == NET_FW_IP_PROTOCOL_UDP) &&
+        (FAILED(rule->get_LocalPorts(&ports.value)) || ports.str() != L"*")) return true;
+    if (FAILED(rule->get_ServiceName(&service.value)) || !service.str().empty() ||
+        FAILED(rule->get_InterfaceTypes(&types.value)) || SysStringLen(types.value) != 3 ||
+        _wcsicmp(types.value, L"All")) return true;
+    VARIANT interfaces{};
+    const auto hr = rule->get_Interfaces(&interfaces);
+    const bool restricted = FAILED(hr) || interfaces.vt != VT_EMPTY;
+    VariantClear(&interfaces);
+    if (restricted) return true;
+
+    // Older firewall implementations lack INetFwRule3. For other failures
+    // we cannot verify that the rule is unrestricted.
+    ComPtr<INetFwRule3> extended;
+    const auto status = rule->QueryInterface(IID_PPV_ARGS(&extended));
+    if (status == E_NOINTERFACE) return false;
+    if (FAILED(status) || !extended) return true;
+    for (auto get : {&INetFwRule3::get_LocalAppPackageId,
+                     &INetFwRule3::get_LocalUserOwner,
+                     &INetFwRule3::get_LocalUserAuthorizedList,
+                     &INetFwRule3::get_RemoteUserAuthorizedList,
+                     &INetFwRule3::get_RemoteMachineAuthorizedList}) {
+        Text value;
+        if (FAILED((extended.Get()->*get)(&value.value)) || SysStringLen(value.value)) return true;
+    }
+    long flags{};
+    return FAILED(extended->get_SecureFlags(&flags)) || flags != NET_FW_AUTHENTICATE_NONE;
 }
 
 std::optional<Rule> parseRule(INetFwRule* rule, const wstring& name) {
@@ -193,12 +248,16 @@ std::optional<Rule> parseRule(INetFwRule* rule, const wstring& name) {
     }
     for (wstring_view mask : {L"/255.255.255.255", L"/32", L"/128"}) {
         if (r.address.ends_with(mask)) {
-            if ((r.address.find(L':') != r.address.npos) != (mask == L"/128")) return {};
+            if (r.address.size() == mask.size() ||
+                (r.address.find(L':') != r.address.npos) != (mask == L"/128")) return {};
             r.address.resize(r.address.size() - mask.size());
             break;
         }
     }
     if (protocol != NET_FW_IP_PROTOCOL_ANY) {
+        // Other protocols have no TCP/UDP port property. Ignore the changed
+        // rule without risking a failed read of the remaining collection.
+        if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP) return {};
         Text ports;
         check(rule->get_RemotePorts(&ports.value));
         const auto port = ports.str();
@@ -208,11 +267,17 @@ std::optional<Rule> parseRule(INetFwRule* rule, const wstring& name) {
         r.protocol = static_cast<unsigned>(protocol);
     }
     if (!validateRule(r).empty()) return {};
+    r.customScope = customScope(rule, protocol);
     return r;
 }
-} // namespace detail
 
-namespace {
+bool matchesBlock(const Rule& existing, const Rule& requested) {
+    // Match the process view's Windows ordinal comparison, including paths
+    // whose case differs outside the C runtime's default ASCII character set.
+    return existing.enabled && !existing.customScope && existing.port == requested.port &&
+           existing.protocol == requested.protocol && peer(existing.address) == peer(requested.address) &&
+           CompareStringOrdinal(existing.path.c_str(), -1, requested.path.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
 std::vector<Rule> readRules(INetFwRules* rules) {
     std::vector<Rule> result;
     forEachRule(rules, [&](INetFwRule* rule, const wstring& name) {
@@ -221,7 +286,7 @@ std::vector<Rule> readRules(INetFwRules* rules) {
     });
     return result;
 }
-} // namespace
+} // namespace detail
 
 std::wstring validateRule(const Rule& r) {
     if (!r.path.empty() && !validPath(r.path))
@@ -243,7 +308,7 @@ std::vector<Rule> listRules(std::wstring& error) {
     error.clear();
     try {
         Firewall fw;
-        return readRules(fw.rules.Get());
+        return detail::readRules(fw.rules.Get());
     } catch (HRESULT hr) {
         error = message(hr);
         return {};
@@ -256,14 +321,13 @@ std::wstring addRule(const Rule& r) {
 
 std::wstring addRule(const Rule& r, std::wstring* createdId) {
     if (!r.id.empty()) return L"新增规则不能指定已有的编号。";
+    if (r.customScope) return L"无法使用自定义范围创建规则。";
     if (auto error = validateRule(r); !error.empty()) return error;
     try {
         Firewall fw;
         auto& rules = fw.rules;
-        const auto address = peer(r.address);
-        for (const auto& existing : readRules(rules.Get())) {
-            if (existing.enabled && existing.port == r.port && existing.protocol == r.protocol &&
-                peer(existing.address) == address && !_wcsicmp(existing.path.c_str(), r.path.c_str()))
+        for (const auto& existing : detail::readRules(rules.Get())) {
+            if (detail::matchesBlock(existing, r))
                 return L"相同的拦截规则已生效。";
         }
         auto rule = detail::draftRule(r);
@@ -286,7 +350,7 @@ std::wstring addRule(const Rule& r, std::wstring* createdId) {
     }
 }
 
-std::wstring removeRule(const std::wstring& id) {
+std::wstring removeRule(const std::wstring& id, const Rule* confirmed) {
     if (!validId(id)) return L"规则编号无效。";
     try {
         Firewall fw;
@@ -298,7 +362,9 @@ std::wstring removeRule(const std::wstring& id) {
         forEachRule(rules.Get(), [&](INetFwRule* rule, const wstring& name) {
             if (_wcsicmp(target.c_str(), name.c_str()) != 0) return;
             ++matches;
-            owned = name == target && isOurs(rule, id);
+            const auto current = detail::parseRule(rule, name);
+            owned = name == target && current && !current->customScope &&
+                    (!confirmed || *current == *confirmed);
         });
         if (matches != 1 || !owned) return L"未找到唯一匹配的 ICM 拦截规则，请刷新后重试。";
         check(rules->Remove(Text(target.c_str()).value));

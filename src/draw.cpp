@@ -1,5 +1,6 @@
 #include "draw.h"
 #include <shellapi.h>
+#include <utility>
 
 namespace icm {
 using namespace D2D1;
@@ -41,23 +42,42 @@ bool Canvas::attach(HWND win,float dpi){
     return true;
 }
 void Canvas::release(){
-    retained=false; icons.clear(); ink.Reset(); target.Reset(); windowTarget.Reset();
+    retained=formatFailed=false;
+    icons.clear(); ink.Reset(); target.Reset(); windowTarget.Reset();
 }
-void Canvas::begin(Color bg){
-    beginUpdate();
+bool Canvas::begin(Color bg){
+    if(!beginUpdate()) return false;
+    ++fullFrame;
     target->Clear(ColorF(bg));
+    return true;
 }
 void Canvas::clip(Box r){
     target->PushAxisAlignedClip(r,D2D1_ANTIALIAS_MODE_ALIASED);
 }
 void Canvas::unclip(){target->PopAxisAlignedClip();}
-void Canvas::beginUpdate(){
+bool Canvas::beginUpdate(){
+    if(!target) return false;
+    // Acquire the target-bound brush before BeginDraw so a failed allocation
+    // leaves no pending drawing session. The next paint recreates the target.
+    if(!ink){
+        const HRESULT created=
+#ifdef ICM_PREVIEW
+            std::exchange(failNextBrush,false) ? E_OUTOFMEMORY :
+#endif
+            target->CreateSolidColorBrush(ColorF(0u),&ink);
+        if(FAILED(created) || !ink){release();return false;}
+    }
+#ifdef ICM_PREVIEW
+    ++drawStarts;
+#endif
     target->BeginDraw();
     target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-    if(!ink) target->CreateSolidColorBrush(ColorF(0u),&ink);
+    return true;
 }
 bool Canvas::end(){
-    if(FAILED(target->EndDraw())) {release();return false;}
+    // DirectWrite errors are independent of EndDraw. Always finish the draw,
+    // but never reuse a frame with missing labels for incremental updates.
+    if(FAILED(target->EndDraw()) || formatFailed) {release();return false;}
     return true;
 }
 ID2D1Brush* Canvas::brush(Color c,float alpha){
@@ -80,8 +100,13 @@ void Canvas::type(std::wstring_view s,Box r,int size,Color c,Align a,bool bold,b
     auto& f=fonts[size*100+10*int(a)+int(bold)+2*int(symbol)];
     if(!f){
         const auto name=symbol?(fluent?L"Segoe Fluent Icons":L"Segoe MDL2 Assets"):L"Segoe UI";
-        if(FAILED(dw->CreateTextFormat(name,nullptr,bold?DWRITE_FONT_WEIGHT_SEMI_BOLD:DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,float(size),L"zh-CN",&f))) return;
+        const HRESULT created=
+#ifdef ICM_PREVIEW
+            std::exchange(failNextFormat,false) ? E_OUTOFMEMORY :
+#endif
+            dw->CreateTextFormat(name,nullptr,bold?DWRITE_FONT_WEIGHT_SEMI_BOLD:DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,float(size),L"zh-CN",&f);
+        if(FAILED(created) || !f){f.Reset();formatFailed=true;return;}
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         f->SetTextAlignment(a==Center?DWRITE_TEXT_ALIGNMENT_CENTER:
@@ -108,20 +133,33 @@ bool Canvas::appIcon(const std::wstring& path,Box r){
     auto [it,inserted]=icons.try_emplace(path);
     it->second.used=++iconUse;
     auto& bmp=it->second.bitmap;
-    if(inserted){
+    if(!bmp){
+        // Retry a transient failure once, after a full redraw has started.
+        // Rows in the current frame and its patches keep the same fallback.
+        auto& failed=it->second.failedFrame;
+        if(!inserted && (!failed || failed==fullFrame)) return false;
+        failed=0;
         wchar_t drive[]={path[0],L':',L'\\',0};
         if(GetDriveTypeW(drive)!=DRIVE_FIXED) return false;
         HICON h{};
         if(ExtractIconExW(path.c_str(),0,&h,nullptr,1)==1 && h){
             ComPtr<IWICBitmap> image;
             ComPtr<IWICBitmapSource> converted;
-            if(SUCCEEDED(wic->CreateBitmapFromHICON(h,&image)) &&
-               SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA,image.Get(),&converted)))
-                target->CreateBitmapFromWicBitmap(converted.Get(),&bmp);
+            auto status=wic->CreateBitmapFromHICON(h,&image);
+            if(SUCCEEDED(status))
+                status=WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA,image.Get(),&converted);
+            if(SUCCEEDED(status))
+                status=
+#ifdef ICM_PREVIEW
+                    std::exchange(failNextIcon,false) ? E_OUTOFMEMORY :
+#endif
+                    target->CreateBitmapFromWicBitmap(converted.Get(),&bmp);
             DestroyIcon(h);
+            if(inserted && (status==E_OUTOFMEMORY || status==D2DERR_RECREATE_TARGET))
+                failed=fullFrame;
         }
+        if(!bmp) return false;
     }
-    if(!bmp) return false;
     target->DrawBitmap(bmp.Get(),r);
     return true;
 }

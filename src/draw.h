@@ -52,19 +52,19 @@ class Canvas {
     ComPtr<ID2D1RenderTarget> target;
     ComPtr<ID2D1SolidColorBrush> ink;
     std::map<int,ComPtr<IDWriteTextFormat>> fonts;
-    struct CachedIcon { ComPtr<ID2D1Bitmap> bitmap; unsigned long long used{}; };
+    struct CachedIcon { ComPtr<ID2D1Bitmap> bitmap; unsigned long long used{},failedFrame{}; };
     std::map<std::wstring,CachedIcon> icons;
-    unsigned long long iconUse{};
-    bool fluent{},retained{};
+    unsigned long long iconUse{},fullFrame{};
+    bool fluent{},retained{},formatFailed{};
     ID2D1Brush* brush(Color c,float alpha=1);
     bool init();
     void type(std::wstring_view s,Box r,int size,Color c,Align a,bool bold,bool symbol);
 public:
     bool attach(HWND win,float dpi);
     void release();
-    void begin(Color bg);
+    [[nodiscard]] bool begin(Color bg);
     bool canPatch() const { return retained && target; }
-    void beginUpdate();
+    [[nodiscard]] bool beginUpdate();
     void clip(Box r);
     void unclip();
     bool end();
@@ -78,6 +78,8 @@ public:
     bool appIcon(const std::wstring& path,Box r);
     void logo(Box r,Color primary);
 #ifdef ICM_PREVIEW
+    bool failNextBrush{},failNextFormat{},failNextIcon{};
+    unsigned drawStarts{};
     ComPtr<IWICBitmap> preview;
     bool offscreen(UINT w,UINT h,float dpi=96);
     bool save(const wchar_t* file);

@@ -54,7 +54,7 @@ function Get-TestUninstaller {
     $path
 }
 
-function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,guide', [switch]$Reject, [switch]$RejectFolder) {
+function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,guide', [switch]$Reject, [switch]$RejectFolder, [switch]$Blocked, [int]$LateFailure = 0) {
     Assert-PlainPath $root
     Assert-PlainPath $tempDir
     Assert-PlainPath $app
@@ -68,7 +68,9 @@ function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,g
         $path = $Package.Path
         Assert-PlainPath $path
         Assert-Check ((Get-FileHash -LiteralPath $path).Hash -eq $Package.Hash) 'Test package changed'
-        $flags += ' /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR="{0}" /TASKS="" /COMPONENTS={1}' -f $app, $Components
+        $flags += ' /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR="{0}" /TASKS=""' -f $app
+        if ($Components) { $flags += " /COMPONENTS=$Components" }
+        if ($LateFailure) { $flags += " /ICMLockAfterCore=$LateFailure" }
     } else {
         $path = Get-TestUninstaller
         $uninstallHash = (Get-FileHash -LiteralPath $path).Hash
@@ -76,7 +78,18 @@ function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,g
     $proc = Start-Process -FilePath $path -ArgumentList $flags -WorkingDirectory $root -WindowStyle Hidden -Wait -PassThru
     try { $code = $proc.ExitCode } finally { $proc.Dispose() }
     if (!$Package -and $code -eq 0) {Clear-ICMTestTemp $tempDir $uninstallHash}
-    if ($RejectFolder) {
+    if ($LateFailure) {
+        $detail = Get-Content -LiteralPath $log -Raw
+        $expected = if ($LateFailure -eq 1) { 'ICM restored previous ICM.exe' } else { 'ICM retained verified digest for retry: ICM.exe' }
+        Assert-Check ($code -ne 0 -and $detail -match 'ICM test lock acquired after core replacement' -and
+            $detail -match 'Rolling back changes' -and $detail -match $expected) "Expected a rollback after replacing the core (exit $code). See $log"
+        Write-Host "PASS  $Stage handled the post-write error with exit code $code"
+    } elseif ($Blocked) {
+        $refused = if ($Package) { $code -eq 7 } else { $code -ne 0 }
+        Assert-Check ($refused -and (Get-Content -LiteralPath $log -Raw) -match 'ICM file unavailable:') "Expected a file conflict (exit $code). See $log"
+        Write-Host "PASS  $Stage refused with exit code $code"
+        if (!$Package) { Clear-ICMTestTemp $tempDir $uninstallHash }
+    } elseif ($RejectFolder) {
         # CheckLocation rejects occupied destinations from PrepareToInstall.
         Assert-Check ($code -eq 7) "Expected a rejected destination (exit $code). See $log"
     } elseif ($Reject) {
@@ -131,6 +144,79 @@ function New-Fixture([string]$Path, [string]$Text) {
     } finally { $stream.Dispose() }
 }
 
+function Test-ReplacedCore([string]$Stage, $Package) {
+    Assert-PlainPath $exe
+    $prior = [IO.File]::ReadAllBytes($exe)
+    $state = (Get-FileHash -LiteralPath $ini).Hash
+    $text = "FileTest $Stage $token"
+    [IO.File]::Delete($exe)
+    New-Fixture $exe $text
+    try {
+        Invoke-FileTest $Stage $Package -RejectFolder
+        Assert-PlainPath $exe
+        Assert-Check ([IO.File]::ReadAllText($exe) -ceq $text -and (Get-FileHash -LiteralPath $ini).Hash -eq $state) 'Setup replaced foreign content or changed state'
+        Assert-Check ((Get-Content -LiteralPath (Join-Path $root "$Stage.log") -Raw) -match 'ICM core content differs') 'Expected a core conflict'
+    } finally {
+        Assert-PlainPath $exe
+        if ([IO.File]::ReadAllText($exe) -ceq $text) {
+            [IO.File]::Delete($exe)
+            $restore = [IO.File]::Open($exe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+            try { $restore.Write($prior,0,$prior.Length) } finally { $restore.Dispose() }
+        }
+    }
+    Write-Host "PASS  $Stage preserved the replacement executable and installation state"
+}
+
+function Test-OccupiedTarget([string]$Stage, [string]$Target, [string]$Kind) {
+    Assert-PlainPath $Target
+    $saved = Join-Path $root "$Stage.original"
+    [IO.File]::Move($Target, $saved)
+    try {
+        if ($Kind -eq 'directory') {
+            [void](New-Item -Path $Target -ItemType Directory)
+            $fixture = Join-Path $Target 'keep.txt'
+            New-Fixture $fixture $token
+        } else {
+            $fixture = $Target
+            if ($Kind -eq 'other-product') { [IO.File]::Copy($exe, $Target, $false) }
+            else { New-Fixture $fixture $token }
+        }
+        $expected = (Get-FileHash -LiteralPath $fixture).Hash
+        Invoke-FileTest $Stage $new -RejectFolder
+        Assert-PlainPath $fixture
+        Assert-Check ((Get-FileHash -LiteralPath $fixture).Hash -eq $expected) "$Stage changed the replacement"
+        [IO.File]::Delete($fixture)
+        if ($Kind -eq 'directory') { [IO.Directory]::Delete($Target, $false) }
+    } finally {
+        # Keep unexpected content for diagnosis. Never launch it as an uninstaller.
+        if (!(Test-Path -LiteralPath $Target)) { [IO.File]::Move($saved, $Target) }
+    }
+}
+
+function Set-TestComponents([string]$Components, [string]$InvalidGuideHash = '') {
+    Assert-PlainPath $ini
+    $original = [IO.File]::ReadAllText($ini)
+    $edited = $original -replace '(?im)^Components=[^\r\n]*', "Components=$Components"
+    Assert-Check ($edited -cne $original) 'Could not corrupt the component fixture'
+    if ($InvalidGuideHash) {
+        Assert-Check ($edited -notmatch 'GuideSHA256=') 'Expected a core-only fixture'
+        $edited += "`r`nGuideSHA256=$InvalidGuideHash`r`n"
+    }
+    [IO.File]::Delete($ini)
+    New-Fixture $ini $edited
+}
+
+function Remove-TestDigests([switch]$Damage) {
+    Assert-PlainPath $ini
+    $lines = [IO.File]::ReadAllLines($ini)
+    $remaining = @($lines | Where-Object { $_ -notmatch '^\s*(Core|Guide)SHA256\s*=' })
+    Assert-Check ($lines.Count -eq $remaining.Count + 2) 'Expected both test digests'
+    if ($Damage) { $remaining += 'CoreSHA256=broken', ('GuideSHA256=' + '0'*64) }
+    # Recreate only the isolated INI, never write through an existing link.
+    [IO.File]::Delete($ini)
+    New-Fixture $ini (($remaining -join "`r`n") + "`r`n")
+}
+
 $old = Get-FileTestPackage $Older
 $new = Get-FileTestPackage $Current
 Assert-Check ([version]$old.Version -lt [version]$new.Version) 'Expected two increasing versions'
@@ -171,6 +257,71 @@ try {
     New-Fixture $marker $token
     Write-Host 'PASS  FileTest install in a Unicode path with spaces'
 
+    Test-ReplacedCore '01-replaced-upgrade' $new
+    $remover = Get-TestUninstaller
+    $journal = [IO.Path]::ChangeExtension($remover,'.dat')
+    $original = @{}
+    foreach ($file in @($exe,$guide,$ini,$remover,$journal)) { $original[$file] = (Get-FileHash -LiteralPath $file).Hash }
+    # Disable automatic uninstall until the original files have been restored.
+    $installed = $false
+    Test-OccupiedTarget '01-core-directory' $exe 'directory'
+    Test-OccupiedTarget '01-guide-directory' $guide 'directory'
+    Test-OccupiedTarget '01-uninstaller-text' $remover 'text'
+    Test-OccupiedTarget '01-uninstaller-other' $remover 'other-product'
+    if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($journal)).DriveFormat -eq 'NTFS') {
+        $link = Join-Path $root 'journal-copy.dat'
+        [void](New-Item -ItemType HardLink -Path $link -Target $journal)
+        Invoke-FileTest '01-shared-journal' $new -Blocked
+        Assert-PlainPath $link
+        Assert-Check ((Get-FileHash -LiteralPath $link).Hash -eq $original[$journal]) 'A backup changed through a hard link'
+        [IO.File]::Delete($link)
+    }
+    foreach ($prior in $original.Keys) {
+        Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Preflight changed $prior"
+    }
+    $installed = $true
+    Assert-Marker
+    Write-Host 'PASS  Upgrade preserved conflicting directories, replacement uninstallers and original files'
+    foreach ($file in @($exe,$guide,$remover,$journal)) {
+        $locked = [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try { Invoke-FileTest "01-busy-$([IO.Path]::GetFileName($file))" $new -Blocked }
+        finally { $locked.Dispose() }
+        Assert-Contents $old.Version $true
+        foreach ($prior in $original.Keys) {
+            Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Blocked upgrade changed $prior"
+        }
+    }
+    # Inno itself needs exclusive access to its log before it starts Pascal
+    # Script. It can therefore exit before the requested /LOG file exists.
+    $locked = [IO.File]::Open($journal,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+    try {
+        $flags = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{0}\01-journal-uninstall.log"' -f $root
+        $attempt = Start-Process -FilePath $remover -ArgumentList $flags -WorkingDirectory $root -WindowStyle Hidden -Wait -PassThru
+        try { Assert-Check ($attempt.ExitCode -ne 0) 'Uninstall succeeded while its journal was locked' }
+        finally { $attempt.Dispose() }
+    } finally { $locked.Dispose() }
+    Clear-ICMTestTemp $tempDir $original[$remover]
+    Assert-Contents $old.Version $true
+    Assert-Marker
+    foreach ($prior in $original.Keys) {
+        Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Locked journal uninstall changed $prior"
+    }
+    Write-Host 'PASS  Locked journal prevented uninstall and preserved all five files'
+    # Inno may reorder entries when undoing an update to a subset of the keys.
+    $priorValues = ([IO.File]::ReadAllLines($ini) | Sort-Object) -join '|'
+    Invoke-FileTest '01-rollback' $new 'core' -LateFailure 1
+    Assert-Contents $old.Version $true
+    Assert-Marker
+    Assert-Check ((([IO.File]::ReadAllLines($ini) | Sort-Object) -join '|') -ceq $priorValues) 'Rollback changed setup values'
+    foreach ($prior in @($exe,$guide,$remover,$journal)) {
+        Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Rollback changed $prior"
+    }
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Rollback left a backup'
+    Invoke-FileTest '01-busy-rollback' $new -LateFailure 2
+    Assert-PlainPath $exe
+    Assert-Check ([IO.File]::ReadAllText($ini) -match (Get-FileHash -LiteralPath $exe).Hash) 'Busy rollback lost track of the current image'
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Busy rollback left a backup'
+    Assert-Marker
     Invoke-FileTest '02-upgrade' $new
     Assert-Contents $new.Version $true
     Assert-Marker
@@ -185,6 +336,53 @@ try {
         Assert-Check ((Get-FileHash -LiteralPath $file).Hash -eq $before[$file]) "Downgrade changed $file"
     }
     Write-Host 'PASS  Downgrade blocked, program, guide and INI unchanged'
+
+    Test-ReplacedCore '03-replaced-repair' $new
+    $locked = [IO.File]::Open($guide,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        Invoke-FileTest '03-busy-guide' $new 'core' -Blocked
+        Invoke-FileTest '03-busy-uninstall' $null -Blocked
+    } finally { $locked.Dispose() }
+    Assert-Contents $new.Version $true
+    foreach ($file in $before.Keys) {
+        Assert-Check ((Get-FileHash -LiteralPath $file).Hash -eq $before[$file]) "Blocked operation changed $file"
+    }
+    Write-Host 'PASS  Locked guide prevented removal and uninstall without losing state'
+
+    $remover = Get-TestUninstaller
+    $locked = [IO.File]::Open($remover,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        Invoke-FileTest '03-locked-remover' $null -Blocked
+    } finally { $locked.Dispose() }
+    Assert-Contents $new.Version $true
+    Assert-Marker
+    Write-Host 'PASS  Locked uninstaller left its data and the app available for retry'
+
+    Remove-TestDigests
+    Test-ReplacedCore '03-replaced-no-digest' $new
+    Invoke-FileTest '03-no-digest-repair' $new
+    Assert-Contents $new.Version $true
+    foreach ($file in @($exe,$guide)) {
+        Assert-Check ((Get-FileHash -LiteralPath $file).Hash -eq $before[$file]) "Digest repair changed $file"
+        Assert-Check ([IO.File]::ReadAllText($ini) -match $before[$file]) "Missing restored digest for $file"
+    }
+    Write-Host 'PASS  Same-version repair restored lost digests and rejected an unknown replacement'
+
+    Remove-TestDigests -Damage
+    Test-ReplacedCore '03-replaced-damaged-digest' $new
+    Invoke-FileTest '03-damaged-digest-repair' $new
+    Assert-Contents $new.Version $true
+    foreach ($file in @($exe,$guide)) {
+        Assert-Check ([IO.File]::ReadAllText($ini) -match $before[$file]) "Corrupt digest not restored for $file"
+    }
+    Write-Host 'PASS  Same-version repair restored malformed and incorrect digests only for verified content'
+
+    Assert-PlainPath $exe
+    [IO.File]::Delete($exe)
+    Invoke-FileTest '03-missing-repair' $new
+    Assert-Contents $new.Version $true
+    Assert-Check ((Get-FileHash -LiteralPath $exe).Hash -eq $before[$exe]) 'Missing executable was not restored'
+    Write-Host 'PASS  Missing executable restored after the lock was released'
 
     # Replace only the verified test copy. Never truncate an existing hard link.
     Assert-PlainPath $exe
@@ -202,18 +400,93 @@ try {
     Assert-Marker
     Write-Host 'PASS  Optional guide restored'
 
+    Remove-TestDigests
     Invoke-FileTest '06-uninstall' $null
     $installed = $false
     Assert-Marker
     $left = @(Get-ChildItem -LiteralPath $app -Force)
     Assert-Check ($left.Count -eq 1 -and $left[0].FullName -eq $marker) 'Files left behind by uninstaller'
     [IO.File]::Delete($marker)
-    Write-Host 'PASS  Uninstall retained only the sentinel'
+    Write-Host 'PASS  Without digest fields uninstall retained only the sentinel'
+
+    # The user can place a copy of the public guide next to a core-only install.
+    # Even an exact hash match must not transfer ownership to the uninstaller.
+    $guideSource = Join-Path $workspace 'installer\Guide.html'
+    Assert-PlainPath $guideSource
+    Assert-Check ((Get-FileHash -LiteralPath $guideSource).Hash -eq $before[$guide]) 'Guide source differs from packaged guide'
+    Invoke-FileTest '06-core-only' $new 'core'
+    $installed = $true
+    Assert-Contents $new.Version $false
+    Set-TestComponents 'core,invalid' 'damaged'
+    Invoke-FileTest '06-core-bad-record' $new ''
+    Assert-Contents $new.Version $false
+    [IO.File]::Copy($guideSource,$guide,$false)
+    Set-TestComponents 'core,invalid' ('Z' * 64)
+    Invoke-FileTest '06-core-nonhex-record' $new ''
+    Assert-Check ([IO.File]::ReadAllText($ini) -notmatch 'GuideSHA256=') 'Repair claimed an unowned guide'
+    Invoke-FileTest '06-core-remove' $null
+    $installed = $false
+    Assert-PlainPath $guide
+    Assert-Check ((Get-FileHash -LiteralPath $guide).Hash -eq $before[$guide]) 'User-provided guide changed'
+    [IO.File]::Delete($guide)
+    Write-Host 'PASS  Core-only uninstall preserved a separately added identical guide'
+
+    Invoke-FileTest '06-damaged-full' $new
+    $installed = $true
+    Assert-Contents $new.Version $true
+    New-Fixture $marker $token
+    Set-TestComponents 'core,invalid'
+    Invoke-FileTest '06-repair-full-record' $new ''
+    Assert-Contents $new.Version $true
+    Set-TestComponents 'core,invalid'
+    Invoke-FileTest '06-damaged-full-remove' $null
+    $installed = $false
+    Assert-Check (!(Test-Path -LiteralPath $guide)) 'A damaged list lost ownership of the installed guide'
+    Assert-Marker
+    [IO.File]::Delete($marker)
+    Invoke-FileTest '06-damaged-core' $new 'core'
+    $installed = $true
+    Assert-Contents $new.Version $false
+    [IO.File]::Copy($guideSource,$guide,$false)
+    Set-TestComponents 'guide,invalid'
+    Invoke-FileTest '06-damaged-core-remove' $null
+    $installed = $false
+    Assert-PlainPath $guide
+    Assert-Check ((Get-FileHash -LiteralPath $guide).Hash -eq $before[$guide]) 'A damaged list claimed a user guide'
+    [IO.File]::Delete($guide)
+    Write-Host 'PASS  Corrupt component lists neither abandoned the installed guide nor claimed a separate copy'
+
+    Invoke-FileTest '06-change-guide' $new
+    $installed = $true
+    Assert-Contents $new.Version $true
+    Assert-Check ((Get-FileHash -LiteralPath $guide).Hash -eq $before[$guide]) 'Unexpected guide before replacement'
+    [IO.File]::Delete($guide)
+    $editedFiles[$guide] = "Edited guide $token"
+    New-Fixture $guide $editedFiles[$guide]
+    Invoke-FileTest '06-cancel-guide' $new 'core'
+    Assert-PlainPath $guide
+    Assert-Check ([IO.File]::ReadAllText($guide) -ceq $editedFiles[$guide]) 'Deselecting the guide changed user content'
+    Assert-Check ([IO.File]::ReadAllText($ini) -notmatch 'GuideSHA256=') 'Stale ownership of deselected guide'
+    [IO.File]::Delete($guide)
+    [IO.File]::Copy($guideSource,$guide,$false)
+    # Simulate the stale digest left by earlier installers on deselection.
+    Assert-PlainPath $ini
+    $saved = [IO.File]::ReadAllText($ini)
+    [IO.File]::Delete($ini)
+    New-Fixture $ini ($saved + "`r`nGuideSHA256=$($before[$guide])`r`n")
+    Invoke-FileTest '06-detached-remove' $null
+    $installed = $false
+    Assert-PlainPath $guide
+    Assert-Check ((Get-FileHash -LiteralPath $guide).Hash -eq $before[$guide]) 'Detached guide was removed'
+    Assert-Check (@(Get-ChildItem -LiteralPath $app -Force).Count -eq 1) 'Detached guide uninstall left unexpected files'
+    [IO.File]::Delete($guide)
+    Write-Host 'PASS  Deselecting an edited guide relinquished ownership, even after adding a matching copy'
 
     Invoke-FileTest '07-fresh-current' $new
     $installed = $true
     Assert-Contents $new.Version $true
     Save-InstalledSize $new.Version
+    Remove-TestDigests
     foreach ($file in @($guide, $exe)) {
         Assert-PlainPath $file
         Assert-Check ((Get-FileHash -LiteralPath $file).Hash -eq $before[$file]) "Unexpected test file before editing: $file"

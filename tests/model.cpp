@@ -74,6 +74,30 @@ int main() {
     assert(project(data, L"程序", 0, 0, false).rows.size() == 2);
     assert(project(data, L"314", 0, 0, false).rows.size() == 2);
     assert(project(data, L"[::1]:51389", 0, 0, false).rows.size() == 1);
+    // Reusing the formatting buffer must not carry an IPv6 suffix, scope or
+    // digits of a long port into a short IPv4 row (or the other way around).
+    auto scoped = loop6;
+    scoped.local = L"fe80::1234:5678:9abc:def0%12";
+    scoped.localPort = 65535;
+    scoped.remote = L"2001:db8::3";
+    scoped.remotePort = 0;
+    auto shortRow = web;
+    shortRow.remotePort = 9;
+    const std::vector<Connection> mixed{scoped, shortRow, udp, local};
+    assert(localText(scoped) == L"[fe80::1234:5678:9abc:def0%12]:65535");
+    assert(remoteText(scoped) == L"[2001:db8::3]:0");
+    for (int col : {-1, 2, 5}) for (bool desc : {false,true}) {
+        for (auto q : {L"%12]:65535", L"[FE80::1234", L"::3]:0"}) {
+            const auto r = project(mixed, q, 0, col, desc);
+            assert(r.rows.size() == 1 && r.rows.front() == 0);
+        }
+        auto r = project(mixed, L"203.0.113.3:9", 0, col, desc);
+        assert(r.rows.size() == 1 && r.rows.front() == 1);
+        assert(project(mixed, L"203.0.113.3:95", 0, col, desc).rows.empty());
+        // Ties follow the default order in either direction, including loopback.
+        const auto tied = project({local,web}, {}, 0, col, desc);
+        assert(tied.rows.size() == 2 && tied.rows[0] == 1 && tied.rows[1] == 0);
+    }
     assert(project(data, L"203.0.113.3", 0, 0, false).rows.size() == 2);
     assert(project(data, L"no match", 0, 0, false, 0, {}, ViewKind::Groups).groups.empty());
     assert(project(data, L"无所属进程", 0, 0, false, 0, {}, ViewKind::Groups).groups.empty());
@@ -125,6 +149,55 @@ int main() {
     assert(page.groups.size() == 2 && page.groups[0].total == 3 && page.groups[1].total == 1);
     assert(instances[page.groups[0].first].pid == 40 && instances[page.groups[1].first].pid == 41);
     assert(project(instances, L"", 0, -1, false, 41, exact).rows.size() == 1);
+    // Exact and substring searches agree with firewall duplicate detection.
+    auto accented = web, plain = other;
+    accented.image = {L"Пример.exe", L"C:\\Écho\\Δelta\\Пример.exe"};
+    plain.image = {L"Пример.exe", L"C:\\Echo\\Δelta\\Пример.exe"};
+    const std::vector<Connection> variants{plain, accented};
+    for (bool byPath : {false, true}) {
+        const auto query = byPath ? L"" : L"écho\\δelta\\пример";
+        const auto path = byPath ? L"c:\\écho\\δelta\\пример.EXE" : L"";
+        const auto rows = project(variants, query, 0, -1, false, 0, path);
+        const auto groups = project(variants, query, 0, -1, false, 0, path, ViewKind::Groups);
+        assert(rows.rows.size() == 1 && rows.rows[0] == 1);
+        assert(groups.groups.size() == 1 && groups.groups[0].first == 1);
+    }
+    // Repeated directories make a near-miss expensive. Multiple sockets can
+    // share the long path, but never a PID or endpoint search result.
+    std::wstring nested;
+    for (int i = 0; i < 200; ++i) nested += L"node_modules\\pkg\\";
+    auto deep = web, sibling = other;
+    deep.image = {web.name(), L"C:\\" + nested + nested + L"alpha\\Browser.exe"};
+    sibling.image = {web.name(), L"C:\\" + nested + nested + L"beta\\Browser.exe"};
+    auto another = deep;
+    another.localPort = 60001;
+    auto shared = deep;
+    shared.pid = 65002;
+    auto secondSibling = sibling;
+    secondSibling.localPort = 60002;
+    auto thirdSibling = sibling;
+    thirdSibling.localPort = 60003;
+    auto third = duplicate;
+    third.image = {web.name(), L"C:\\" + nested + nested + L"Δelta\\Browser.exe"};
+    auto secondThird = third;
+    secondThird.localPort = 60004;
+    // Interleave independent paths, including a short one, then revisit both
+    // positive and negative matches. A new query starts with no cached hits.
+    const std::vector<Connection> longPaths{deep, listen, sibling, another, shared, third,
+                                           secondSibling, secondThird, thirdSibling};
+    auto checkSearch = [&](const std::wstring& query, std::vector<std::size_t> expected, std::size_t pids) {
+        const auto rows = project(longPaths, query, 0, 1, false);
+        const auto groups = project(longPaths, query, 0, -1, false, 0, {}, ViewKind::Groups);
+        assert(rows.rows == expected && groups.groups.size() == pids);
+    };
+    checkSearch(nested + L"missing", {}, 0);
+    checkSearch(nested + L"BeTa", {2, 6, 8}, 1);
+    checkSearch(nested + L"ALPHA", {0, 3, 4}, 2);
+    checkSearch(nested + L"δELTa", {5, 7}, 1);
+    checkSearch(L"60001", {3}, 1);
+    checkSearch(L"60002", {6}, 1);
+    checkSearch(L"60003", {8}, 1);
+    checkSearch(L"65002", {4}, 1);
     for (auto kind : {ViewKind::Rows, ViewKind::Groups}) {
         page = project({}, L"", 0, -1, false, 0, {}, kind);
         assert(page.rows.empty() && page.groups.empty() && !page.processes &&

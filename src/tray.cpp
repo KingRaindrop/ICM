@@ -6,6 +6,7 @@
 #include <string>
 #include <algorithm>
 #include <memory>
+#include <new>
 
 namespace icm {
 namespace {
@@ -15,28 +16,53 @@ constexpr size_t maxPathChars=30000;
 bool sameImage(HWND window) {
     DWORD pid{};
     if (!window || !GetWindowThreadProcessId(window, &pid)) return false;
-    auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    std::unique_ptr<void,decltype(&CloseHandle)> process(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid),CloseHandle);
     if (!process) return false;
-    std::wstring other(32768,L'\0'), self(32768,L'\0');
-    DWORD count=static_cast<DWORD>(other.size());
-    auto length=GetModuleFileNameW(nullptr,self.data(),static_cast<DWORD>(self.size()));
-    bool ok = length && length<self.size() &&
-              QueryFullProcessImageNameW(process,0,other.data(),&count) &&
-              CompareStringOrdinal(self.data(),length,other.data(),count,TRUE)==CSTR_EQUAL;
-    CloseHandle(process);
-    return ok;
-}
-
-bool forwardInspect(HWND dest, HWND sender, const std::wstring& path) {
-    COPYDATASTRUCT data{inspectMessage,static_cast<DWORD>((path.size()+1)*sizeof(wchar_t)),
-                        const_cast<wchar_t*>(path.c_str())};
-    DWORD_PTR reply{};
-    return SendMessageTimeoutW(dest, WM_COPYDATA, reinterpret_cast<WPARAM>(sender),
-            reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT, 2000, &reply) && reply;
+    constexpr DWORD capacity=32768;
+    std::unique_ptr<wchar_t[]> paths(new(std::nothrow) wchar_t[capacity*2]);
+    if (!paths) return false;
+    auto self=paths.get(), other=self+capacity;
+    DWORD count=capacity;
+    if (!QueryFullProcessImageNameW(process.get(),0,other,&count) || !count) return false;
+    auto matches=[&](DWORD n) {
+        return n==count && n<capacity && CompareStringOrdinal(self,n,other,count,TRUE)==CSTR_EQUAL;
+    };
+    if (matches(GetModuleFileNameW(nullptr,self,capacity))) return true;
+    // The module name may preserve the launcher's extended path prefix.
+    // Only a mismatch needs the second process query in Win32 path format.
+    DWORD length=capacity;
+    return QueryFullProcessImageNameW(GetCurrentProcess(),0,self,&length) && matches(length);
 }
 
 constexpr UINT trayEvent = WM_APP + 1, openWindow = WM_APP + 10, closeWindow = WM_APP + 11;
-constexpr UINT_PTR retryIcon = 1, retryOpen = 2;
+enum class Delivery { Accepted, Rejected, Unavailable, TimedOut };
+
+Delivery sendActivation(HWND dest, UINT message, WPARAM wp, LPARAM lp, UINT timeout) {
+    DWORD_PTR reply{};
+    SetLastError(ERROR_SUCCESS);
+    if (SendMessageTimeoutW(dest, message, wp, lp, SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT|SMTO_BLOCK,
+                            timeout, &reply)) {
+        if (message==openWindow && reply==openUnavailable) return Delivery::Unavailable;
+        return message==WM_COPYDATA && !reply ? Delivery::Rejected : Delivery::Accepted;
+    }
+    // A timeout can be reported even when the receiving procedure has begun.
+    const DWORD error=GetLastError();
+    return !error || error==ERROR_TIMEOUT ? Delivery::TimedOut : Delivery::Unavailable;
+}
+
+Delivery forwardInspect(HWND dest, HWND sender, const std::wstring& path, UINT timeout, DWORD request=0) {
+    // The launcher uses the original tag. On the x64 host-to-window hop the
+    // upper half identifies one user action across all its delivery attempts.
+    static_assert(sizeof(ULONG_PTR)==8);
+    COPYDATASTRUCT data{inspectMessage|(ULONG_PTR(request)<<32),static_cast<DWORD>((path.size()+1)*sizeof(wchar_t)),
+                        const_cast<wchar_t*>(path.c_str())};
+    return sendActivation(dest, WM_COPYDATA, reinterpret_cast<WPARAM>(sender),
+                          reinterpret_cast<LPARAM>(&data), timeout);
+}
+
+constexpr UINT inspectAccepted = WM_APP + 13, inspectRejected = WM_APP + 14;
+constexpr UINT activationWait = 50;
 
 // The tray host has no renderer, snapshot, worker thread or periodic timer.
 // The UI is a disposable child process, so closing it returns all of its memory.
@@ -45,20 +71,52 @@ struct Host {
     NOTIFYICONDATAW icon{};
     UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     unsigned retries{}, openRetries{};
+    bool iconReady{}, iconV4{};
+    bool registering{}, taskbarChanged{}, closing{};
+    UINT_PTR iconTimer{}, openTimer{}, nextTimer{};
+    DWORD request{};
+    bool checkingStartup{}, uncertain{};
     HANDLE child{};
     std::wstring inspect;
     DWORD pid{};
 
+    UINT_PTR armTimer(UINT delay) {
+        // KillTimer does not remove queued messages. Both retry paths must
+        // use fresh IDs, including across repeated Explorer restarts.
+        if (++nextTimer==0) ++nextTimer;
+        return SetTimer(window,nextTimer,delay,nullptr) ? nextTimer : 0;
+    }
+
     void installIcon() {
-        KillTimer(window, retryIcon);
-        if (Shell_NotifyIconW(NIM_ADD, &icon)) {
+        if (closing) return;
+        // Shell calls may dispatch another TaskbarCreated. Defer the new
+        // registration to the bounded retry path instead of nesting calls.
+        if (registering) { taskbarChanged=true; return; }
+        registering=true;
+        if (iconTimer) KillTimer(window,iconTimer);
+        iconTimer=0;
+        const bool added = Shell_NotifyIconW(NIM_ADD, &icon) ||
+                           (!closing && Shell_NotifyIconW(NIM_MODIFY, &icon));
+        if (added && !closing) {
             icon.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &icon);
-            retries = 0;
-        } else if (++retries <= 3) {
-            // Explorer may not yet be ready when it broadcasts TaskbarCreated.
-            SetTimer(window, retryIcon, 1200, nullptr);
+            iconV4 = Shell_NotifyIconW(NIM_SETVERSION, &icon) != FALSE;
         }
+        registering=false;
+        iconReady = added && !taskbarChanged && !closing;
+        taskbarChanged=false;
+        if (iconReady) {
+            retries = 0;
+        } else if (!closing && ++retries <= 3) {
+            // Explorer may not yet be ready when it broadcasts TaskbarCreated.
+            iconTimer=armTimer(1200);
+        }
+    }
+
+    // Retry an exhausted registration on user activity, never by polling.
+    void ensureIcon() {
+        if (iconReady || iconTimer || registering || closing) return;
+        retries = 0;
+        installIcon();
     }
 
     HWND childWindow() const {
@@ -72,10 +130,27 @@ struct Host {
         return nullptr;
     }
 
+    void cancelOpen() {
+        if (openTimer) KillTimer(window,openTimer);
+        openTimer=0;
+        openRetries=0;
+        checkingStartup=uncertain=false;
+        inspect.clear();
+    }
+
+    bool schedule() {
+        if (openRetries>=16) return false;
+        openTimer=armTimer(250u << (openRetries/4));
+        if (!openTimer) return false;
+        ++openRetries;
+        return true;
+    }
+
     void launch() {
         std::wstring path(32768, L'\0');
         DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
         if (!n || n >= path.size()) {
+            cancelOpen();
             MessageBoxW(window, L"无法获取 ICM 程序路径。", L"ICM", MB_ICONERROR);
             return;
         }
@@ -89,21 +164,61 @@ struct Host {
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
                             nullptr, &si, &pi)) {
+            cancelOpen();
             MessageBoxW(window, L"无法打开 ICM 窗口，请检查程序路径和运行权限。", L"ICM", MB_ICONERROR);
             return;
         }
-        inspect.clear();
+        cancelOpen();
         CloseHandle(pi.hThread);
         child = pi.hProcess;
         pid = pi.dwProcessId;
         AllowSetForegroundWindow(pid);
+        // CreateProcess can succeed before the window fails to initialize.
+        // Observe startup briefly without ever launching a replacement here.
+        checkingStartup=true;
+        if (!schedule()) reportFailure();
     }
 
-    void show(unsigned retry = 0) {
-        KillTimer(window, retryOpen);
+    void reportFailure(bool unconfirmed=false) {
+        // Never put a selected application path in a shell notification.
+        auto note = icon;
+        note.uFlags = NIF_INFO;
+        note.dwInfoFlags = NIIF_WARNING;
+        if (unconfirmed) {
+            wcscpy_s(note.szInfoTitle, L"ICM · 未收到窗口确认");
+            wcscpy_s(note.szInfo, inspect.empty() ? L"窗口已关闭。如需打开，请稍后点击托盘图标重试。"
+                : L"窗口已关闭。如需查看所选程序的连接，请稍后右键重试。");
+        } else if (checkingStartup && child) {
+            wcscpy_s(note.szInfoTitle, L"ICM · 无法确认窗口状态");
+            wcscpy_s(note.szInfo, L"已请求启动 ICM。如果窗口没有出现，请稍后点击托盘图标重试。");
+        } else {
+            wcscpy_s(note.szInfoTitle, L"ICM · 未能打开窗口");
+            wcscpy_s(note.szInfo, inspect.empty() ? L"请稍后点击托盘图标，重新打开 ICM。"
+                : L"未能显示所选程序的连接。请确认文件仍存在，稍后再次右键查看。");
+        }
+        cancelOpen();
+        if (!iconReady || !Shell_NotifyIconW(NIM_MODIFY, &note)) MessageBeep(MB_ICONWARNING);
+    }
+
+    void attemptOpen() {
         if (child && WaitForSingleObject(child, 0) == WAIT_OBJECT_0) {
+            DWORD exitCode=1;
+            GetExitCodeProcess(child,&exitCode);
             CloseHandle(child);
             child = nullptr;
+            // The user may have closed a window after it handled a message
+            // but before its acknowledgement reached the host.
+            if (checkingStartup || uncertain) {
+                if (exitCode) reportFailure();
+                else if (uncertain) reportFailure(true);
+                else cancelOpen();
+                return;
+            }
+        }
+        if (checkingStartup) {
+            if (childWindow()) cancelOpen();
+            else if (!schedule()) reportFailure();
+            return;
         }
         if (!child) {
             launch();
@@ -111,20 +226,28 @@ struct Host {
         }
         AllowSetForegroundWindow(pid);
         if (HWND ui = childWindow()) {
-            if (!inspect.empty()) {
-                if (forwardInspect(ui, window, inspect)) {
-                    inspect.clear();
-                    return;
-                }
-            } else if (SendMessageTimeoutW(ui, openWindow, 0, 0,
-                                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 300, nullptr)) return;
+            auto result=inspect.empty() ? sendActivation(ui,openWindow,request,reinterpret_cast<LPARAM>(window),activationWait)
+                                        : forwardInspect(ui,window,inspect,activationWait,request);
+            if (result==Delivery::Accepted) {cancelOpen();return;}
+            if (result==Delivery::Rejected) {reportFailure();return;}
+            if (result==Delivery::TimedOut) uncertain=true;
         }
         // Handle an activation arriving between DestroyWindow and process exit.
         // Never start a duplicate while the original child is still alive.
-        if (retry < 8) {
-            openRetries = retry + 1;
-            SetTimer(window, retryOpen, 250, nullptr);
-        } else inspect.clear();
+        // Give slow startups up to 15 s of timer delays. Also stop on timer
+        // allocation failure so neither case leaves an invisible request.
+        if (!schedule()) reportFailure();
+    }
+
+    void show(std::wstring path={}) {
+        if (closing) return;
+        cancelOpen();
+        if (++request==0) ++request;
+        const auto current=request;
+        inspect=std::move(path);
+        ensureIcon();
+        // A nested activation already owns the latest path and its timer.
+        if (!closing && current==request) attemptOpen();
     }
 
     void menu(POINT point) {
@@ -141,10 +264,15 @@ struct Host {
         DestroyMenu(popup);
         PostMessageW(window, WM_NULL, 0, 0);
         if (command == 1) show();
-        if (command == 2) PostMessageW(window, WM_CLOSE, 0, 0);
+        if (command == 2) DestroyWindow(window);
     }
 
     void close() {
+        if (closing) return;
+        closing=true;
+        cancelOpen();
+        if (iconTimer) KillTimer(window,iconTimer);
+        iconTimer=0;
         Shell_NotifyIconW(NIM_DELETE, &icon);
         if (HWND ui = childWindow()) PostMessageW(ui, closeWindow, 0, 0);
         if (child) CloseHandle(child);
@@ -161,7 +289,7 @@ LRESULT CALLBACK trayProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     }
     if (!host) return DefWindowProcW(hwnd, message, wp, lp);
     if (message == host->taskbarCreated && message != 0) {
-        host->retries = 0;
+        if (!host->registering) host->retries = 0;
         host->installIcon();
         return 0;
     }
@@ -181,10 +309,30 @@ LRESULT CALLBACK trayProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
-        if (wp == retryIcon) host->installIcon();
-        if (wp == retryOpen) host->show(host->openRetries);
+        if (host->iconTimer && wp==host->iconTimer) host->installIcon();
+        if (host->openTimer && wp==host->openTimer) {
+            KillTimer(hwnd,host->openTimer);
+            host->openTimer=0;
+            host->attemptOpen();
+        }
+        return 0;
+    case openAccepted: case inspectAccepted: case inspectRejected:
+        if (host->uncertain && (host->inspect.empty()==(message==openAccepted)) && wp==host->request &&
+            static_cast<DWORD>(lp)==host->pid) {
+            if (message==inspectRejected) host->reportFailure();
+            else host->cancelOpen();
+        }
         return 0;
     case trayEvent:
+        // A shell that declines version 4 reports the icon ID in wParam
+        // instead of the high word of lParam. Decode only one convention.
+        if (!host->iconV4 && !HIWORD(lp)) {
+            if (wp == host->icon.uID) {
+                if (lp == WM_LBUTTONUP) host->show();
+                else if (lp == WM_RBUTTONUP) host->menu({-1,-1});
+            }
+            return 0;
+        }
         switch (LOWORD(lp)) {
         case NIN_KEYSELECT:
         case NIN_SELECT: host->show(); break;
@@ -193,11 +341,18 @@ LRESULT CALLBACK trayProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COPYDATA: {
         std::wstring path;
-        if (!receiveInspect(wp,lp,path)) return FALSE;
-        host->inspect=std::move(path);
-        host->show();
+        // Removing the shell icon can dispatch a final synchronous request.
+        // Never acknowledge work that show() can no longer accept.
+        if (host->closing || !receiveInspect(wp,lp,path)) return FALSE;
+        // The validated payload is now owned by this process. Let the
+        // forwarding launcher release its startup mutex before opening the UI.
+        ReplyMessage(TRUE);
+        host->show(std::move(path));
         return TRUE;
     }
+    case checkTrayIcon:
+        host->ensureIcon();
+        return 0;
     case openWindow:
         host->show();
         return 0;
@@ -226,14 +381,45 @@ bool validInspectPath(const std::wstring& path) {
 bool receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected) {
     const auto sender=reinterpret_cast<HWND>(wp);
     const auto data=reinterpret_cast<const COPYDATASTRUCT*>(lp);
-    if (!data || data->dwData!=inspectMessage || !data->lpData ||
+    if (!data || static_cast<DWORD>(data->dwData)!=inspectMessage || !data->lpData ||
         data->cbData<2*sizeof(wchar_t) || data->cbData>(maxPathChars+1)*sizeof(wchar_t) ||
         data->cbData%sizeof(wchar_t) || (expected && expected!=sender) || !sameImage(sender)) return false;
     const auto chars=data->cbData/sizeof(wchar_t);
     const auto text=static_cast<const wchar_t*>(data->lpData);
     if (text[chars-1]) return false;
+    const auto request=static_cast<DWORD>(data->dwData>>32);
+    if (!expected && request) return false;
+    // One UI thread belongs to one host. Keep only a receipt, never a second
+    // copy of a selected path. A retry cannot repeat an already handled action.
+    struct Receipt { HWND host{}; DWORD request{}; bool accepted{}; };
+    thread_local Receipt last;
+    auto acknowledge=[&](bool accepted) {
+        PostMessageW(expected,accepted?inspectAccepted:inspectRejected,request,GetCurrentProcessId());
+        return accepted;
+    };
+    if (request && last.host==expected) {
+        if (request==last.request) {
+            path.clear();
+            // A previous receipt may have failed to queue. The synchronous
+            // duplicate can also time out, so repeat only the acknowledgement.
+            return acknowledge(last.accepted);
+        }
+        if (request-last.request>MAXDWORD/2) return false;
+    }
     path.assign(text,chars-1);
-    return validInspectPath(path);
+    const bool accepted=validInspectPath(path);
+    if (request) {
+        last={expected,request,accepted};
+        // A file lookup may outlast SendMessageTimeout. Cancel any outstanding
+        // retry as well as returning the synchronous result to the caller.
+        return acknowledge(accepted);
+    }
+    return accepted;
+}
+
+int requestTrayExit() {
+    auto host=FindWindowW(trayClass,nullptr);
+    return !host || PostMessageW(host,WM_CLOSE,0,0) ? 0 : 1;
 }
 
 int runTray(bool startHidden, const std::wstring& inspect) {
@@ -248,14 +434,16 @@ int runTray(bool startHidden, const std::wstring& inspect) {
     HWND existing = FindWindowW(trayClass, nullptr);
     if (existing) {
         bool delivered=true;
-        if (!startHidden) {
+        if (startHidden) delivered=PostMessageW(existing, checkTrayIcon, 0, 0)!=FALSE;
+        else {
             DWORD owner{};
             GetWindowThreadProcessId(existing, &owner);
             AllowSetForegroundWindow(owner);
-            if (inspect.empty()) PostMessageW(existing, openWindow, 0, 0);
+            if (inspect.empty()) delivered=PostMessageW(existing, openWindow, 0, 0)!=FALSE;
             else {
                 auto sender=CreateWindowExW(0,L"STATIC",nullptr,0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
-                delivered=sender && sameImage(existing) && forwardInspect(existing,sender,inspect);
+                delivered=sender && sameImage(existing) &&
+                          forwardInspect(existing,sender,inspect,2000)==Delivery::Accepted;
                 if (sender) DestroyWindow(sender);
             }
         }
@@ -274,7 +462,6 @@ int runTray(bool startHidden, const std::wstring& inspect) {
     if (!running) { ReleaseMutex(gate); CloseHandle(gate); return 1; }
 #endif
     Host host;
-    host.inspect=inspect;
     WNDCLASSW wc{};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpfnWndProc = trayProc;
@@ -286,7 +473,7 @@ int runTray(bool startHidden, const std::wstring& inspect) {
     ReleaseMutex(gate);
     CloseHandle(gate);
     if (!IsWindow(host.window)) return 1;
-    if (!startHidden) host.show();
+    if (!startHidden) host.show(inspect);
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
