@@ -25,7 +25,7 @@
 </picture>
 
 <p align="center">
-  <sub>ICM 1.0.10 · 所有截图均为模拟数据 / Sample data</sub>
+  <sub>截图来自 ICM 1.0.10，使用模拟数据 / Sample data from ICM 1.0.10</sub>
 </p>
 
 ## 功能展示
@@ -123,7 +123,7 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 本版使用 **ICM Software 自签名证书**，Windows 可能显示警告或阻止运行。请先[核对摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
 
-[安装、升级与卸载](docs/installer.md) · [更新日志](CHANGELOG.md) · [1.0.10 发行验证与 SHA-256](docs/validation-1.0.10.md)
+[安装、升级与卸载](docs/installer.md) · [更新日志](CHANGELOG.md) · [1.0.11 发行验证与 SHA-256](docs/validation-1.0.11.md)
 
 ## English
 
@@ -143,15 +143,16 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 **Requirements** — Windows 10 version 1709 or later, x64. The app interface is in Simplified Chinese. The installer and offline guide also support English. Viewing connections works as a standard user. Management actions request elevation when needed.
 
-**Before installing** — Exit ICM from the tray before upgrading. Windows may warn about the self-signed ICM Software certificate. Check the [SHA-256 hashes](docs/validation-1.0.10.md) and [signer fingerprint](docs/installer.md#校验下载文件). Do not add the certificate to your trusted roots.
+**Before installing** — Exit ICM from the tray before upgrading. Windows may warn about the self-signed ICM Software certificate. Check the [SHA-256 hashes](docs/validation-1.0.11.md) and [signer fingerprint](docs/installer.md#校验下载文件). Do not add the certificate to your trusted roots.
 
 ## 性能与稳定性
 
 <details>
 <summary><strong>查看版本对照与长期运行记录</strong></summary>
 
-1.0.10 在一次搜索中复用重复长路径的匹配结果。读取不同网络表时会重新核对进程身份，避免将旧连接归到复用同一 PID 的新进程。管理操作仍会复核目标连接。
+1.0.11 在大列表筛选时按命中数量分配索引，同一张网络表中相邻的相同本地地址可以复用转换结果。读取不同网络表时会重新核对进程身份，避免将旧连接归到复用同一 PID 的新进程。管理操作仍会复核目标连接。
 
+- [1.0.11 发行验证](docs/validation-1.0.11.md)汇总了安装、签名及文件校验结果。[开发阶段的性能对照](docs/validation-twenty-four-fixes.md#性能对照)列出了内存占用和合成快照耗时。
 - [1.0.10 稳定性和性能复查](docs/validation-1.0.10-resilience.md)记录了网络采样、托盘通信、绘制和资源占用的对照结果。
 - [1.0.4 与 1.0.5 前台性能对照](docs/performance-1.0.5.md)分别列出大列表基准和真实系统采样，便于区分列表处理耗时与整机 CPU 占用。
 - [1.0.3 离屏渲染 12 小时观察](docs/stability-12h.md)使用模拟连接，记录画面一致性、内存和句柄变化。[1.0.4 发行验证](docs/validation-1.0.4.md)记录了此前版本的签名和安装测试。
@@ -161,7 +162,7 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 ## 开发与验证
 
-当前工作区的未发布变更见[更新日志](CHANGELOG.md#未发布)和[二十四项修复验证](docs/validation-twenty-four-fixes.md)。开发版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
+1.0.11 的变更和测试范围见[更新日志](CHANGELOG.md)和[发行验证](docs/validation-1.0.11.md)。开发版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
 
 需要 Visual Studio 2022 Build Tools 的 MSVC x64 工具链及 Windows SDK。使用 `C++20`、Win32、Direct2D 和 DirectWrite，静态链接 `C++` 运行库。资源图标已包含。打包另需 Inno Setup 7 x64。自签名构建与验签请使用 PowerShell 7.4 或更高版本，详见[开发者构建](docs/installer.md#开发者构建)。日常运行无需安装额外运行库。
 
