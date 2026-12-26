@@ -4,6 +4,7 @@
 #include "../src/actions.h"
 #include "../src/firewall.h"
 #include "../src/pause.h"
+#include "rule-fixture.h"
 #include <objbase.h>
 #include <shellapi.h>
 #ifdef NDEBUG
@@ -24,9 +25,11 @@ struct Fake {
     Connection* selectionDuringLaunch{};
     Rule added;
     HANDLE stop{};
+    Job* timingJob{};
+    ULONGLONG deadline{};
     wstring args, prompt, errorTitle, errorBody;
     bool admin = true, accept = true, current = true, cancelElevation{}, modified{};
-    bool dialogError{};
+    bool dialogError{}, disabled{}, toggleEnabled{}, hiddenDuplicate{};
     PauseCase pause{};
     void (*onConfirm)(Connection&){};
     int scans{}, endpointChecks{}, duplicateAt{};
@@ -87,7 +90,10 @@ DWORD fakeWait(DWORD count, const HANDLE* handles, BOOL all, DWORD timeout) {
     return WaitForMultipleObjects(count, handles, all, 0);
 }
 BOOL fakeReady(HANDLE event) {
-    return fake.pause == PauseCase::ReadyError ? FALSE : SetEvent(event);
+    if (fake.pause == PauseCase::ReadyError || !SetEvent(event)) return FALSE;
+    assert(fake.timingJob && WaitForSingleObject(fake.timingJob->ready, 0) == WAIT_OBJECT_0);
+    fake.deadline = readPauseDeadline(*fake.timingJob);
+    return TRUE;
 }
 } // namespace
 
@@ -135,10 +141,16 @@ PauseFilter::~PauseFilter() { ++fake.stopped; }
 std::vector<Rule> listRules(std::wstring&) {
     Rule item = original;
     ++fake.lists;
+    item.enabled = !fake.disabled;
+    if (fake.toggleEnabled && fake.lists == 2) item.enabled = !item.enabled;
     if (fake.lists == fake.duplicateAt) {
+        if (fake.hiddenDuplicate) {
+            item.duplicateId = true;
+            return {item};
+        }
         Rule copy = item;
         copy.port = 8080;
-        return {item, copy};
+        return fixtureRules({item, copy});
     }
     if (fake.lists == fake.restrictedAt) item.customScope = true;
     if (fake.modified && fake.lists == 2) item.path = L"C:\\Other.exe";
@@ -153,7 +165,9 @@ std::wstring addRule(const Rule& r) {
 }
 std::wstring removeRule(const std::wstring& key, const Rule* confirmed) {
     assert(fake.accept && fake.confirmations == 1 && key == sampleGuid && fake.lists == 2);
-    assert(confirmed && *confirmed == original);
+    auto expected = original;
+    expected.enabled = !fake.disabled;
+    assert(confirmed && *confirmed == expected);
     ++fake.removed;
     return {};
 }
@@ -202,11 +216,18 @@ int run(Op op, bool reselect = false) {
     if (op == Op::Pause) {
         assert(job.stop && job.ready && WaitForSingleObject(job.ready, 0) == WAIT_TIMEOUT);
         fake.stop = job.stop;
-    } else assert(!job.stop && !job.ready);
+        assert(!job.clockName.empty() && !readPauseDeadline(job));
+        fake.timingJob = &job;
+    } else assert(!job.stop && !job.ready && job.clockName.empty());
+    const auto before = pauseClockMs();
     int code = dispatch(fake.args);
     if (job.ready) {
         const bool published = !code || fake.pause == PauseCase::WaitError;
         assert(WaitForSingleObject(job.ready, 0) == (published ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
+        assert(published ? (fake.deadline >= before + pauseDurationMs &&
+                            fake.deadline <= pauseClockMs() + pauseDurationMs) : !fake.deadline);
+        assert(!readPauseDeadline(job)); // The helper released the clock on exit.
+        fake.timingJob = nullptr;
         CloseHandle(job.ready);
         CloseHandle(job.stop);
     }
@@ -257,7 +278,7 @@ int main() {
         assert(run(Op::Pause) == (expired ? 0 : 1) && fake.errors == !expired);
         assert(fake.started == (status != PauseCase::PreflightError) && fake.stopped == fake.started);
     }
-    std::puts("PASS: confirmation failures, pause preflight, signalling and cleanup before error reporting");
+    std::puts("PASS: pause preflight, shared deadline at readiness, cleanup and confirmation failures");
     reset();
     assert(run(Op::BlockTarget) == 0 && fake.created == 1 && !fake.terminated);
     assert(fake.added.path == original.path && fake.added.address == original.address &&
@@ -334,11 +355,13 @@ int main() {
     assert(dispatch(removeArgs, true) == 1 && fake.errors == 1 && !fake.removed);
     assert(fake.errorTitle.find(L"Removal incomplete") != wstring::npos);
     for (int stage : {1, 2}) {
-        for (bool english : {false, true}) {
+        for (bool english : {false, true}) for (bool hidden : {false, true}) {
             reset();
             fake.duplicateAt = stage;
+            fake.hiddenDuplicate = hidden;
             assert(dispatch(removeArgs, english) == 1 && !fake.removed && fake.errors == 1);
             assert(fake.confirmations == stage - 1 && fake.lists == stage);
+            assert(fake.errorBody.find(english ? L"share this ID" : L"同一编号") != wstring::npos);
         }
         reset();
         fake.restrictedAt = stage;
@@ -350,6 +373,19 @@ int main() {
         assert(fake.confirmations == stage - 1 && fake.errorTitle.find(L"Removal incomplete") != wstring::npos);
         assert(fake.errorBody.find(stage == 1 ? L"additional restrictions" : L"changed") != wstring::npos);
     }
+    for (bool english : {false, true}) for (bool disabled : {false, true}) {
+        reset();
+        fake.disabled = disabled;
+        assert(dispatch(removeArgs, english) == 0 && fake.removed == 1 && fake.lists == 2);
+        const auto status = english ? (disabled ? L"Disabled" : L"Enabled") : (disabled ? L"已停用" : L"已启用");
+        assert(fake.prompt.find(status) != wstring::npos && fake.prompt.find(sampleGuid) != wstring::npos);
+        reset();
+        fake.disabled = disabled;
+        fake.toggleEnabled = true;
+        assert(dispatch(removeArgs, english) == 1 && !fake.removed && fake.errors == 1);
+        assert(fake.confirmations == 1 && fake.lists == 2);
+    }
+    std::puts("PASS: bilingual removal status, state changes and visible/hidden duplicate IDs in both snapshots");
     reset();
     fake.accept = false;
     assert(dispatch(removeArgs, true) == 2 && !fake.removed && fake.confirmations == 1);

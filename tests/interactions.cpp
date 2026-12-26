@@ -6,31 +6,65 @@
 #include <functional>
 #include <stdexcept>
 
+#ifdef ICM_TEST_ALLOCATIONS
+#include <cstdlib>
+#include <new>
+// Reject only the next C++ allocation on the single-threaded UI harness.
+static bool denyNext{};
+void* operator new(size_t size) {
+    if(denyNext){denyNext=false;throw std::bad_alloc{};}
+    if(auto p=std::malloc(size?size:1))return p;
+    throw std::bad_alloc{};
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p,size_t) noexcept { std::free(p); }
+#endif
+
 namespace icm {
 // Keep the retained-frame branch available, including on headless test hosts.
 // Pixel equivalence is tested separately by the preview renderer.
 struct TestCanvas {
-    enum Fault { None, Attach, Begin, End } fault{};
+    enum Fault { None, Attach, Begin, End, Allocation } fault{};
+    int starts{},ends{},clips{};
+    bool projectionWarning{};
     bool retained{};
     int readOnlyBadge{};
+    std::wstring countdown;
+    bool customRange{},allRange{},hasId{};
+    bool restrictedPath{},allApps{};
     Box warning{},exact{};
     bool attach(HWND,float) { return fault!=Attach; }
     bool canPatch() const { return retained; }
     void release() { retained=false; }
-    bool begin(Color) { warning=exact={}; readOnlyBadge=0; return beginUpdate(); }
-    bool beginUpdate() { if(fault!=Begin)return true; release();return false; }
-    bool end() { retained=fault!=End; return retained; }
+    bool begin(Color) {
+        projectionWarning=false;
+        warning=exact={}; readOnlyBadge=0; countdown.clear();
+        customRange=allRange=hasId=false;
+        restrictedPath=allApps=false;
+        return beginUpdate();
+    }
+    bool beginUpdate() { if(fault!=Begin){++starts;return true;} release();return false; }
+    bool end() { retained=fault!=End; ++ends; return retained; }
     bool appIcon(const std::wstring&,Box) { return false; }
-    void clip(Box) {}
-    void unclip() {}
+    void clip(Box) { ++clips; }
+    void unclip() { --clips; }
     void rect(Box,Color,float=1) {}
     void pill(Box,float,Color,float=1) {}
     void border(Box,float,Color,float=1) {}
     void line(float,float,float,float,Color,float=1) {}
     void dot(float,float,float,Color) {}
     void text(std::wstring_view s,Box r,int,Color,Align=Left,bool=false) {
+        if(fault==Allocation)throw std::bad_alloc{};
+        if(s==L"列表生成失败")projectionWarning=true;
         if(s==L"启用·只读")readOnlyBadge=1;
         if(s==L"停用·只读")readOnlyBadge=2;
+        if(s==L"自定义范围")customRange=true;
+        if(s.starts_with(L"未指定路径"))restrictedPath=true;
+        if(s==L"所有应用" || s==L"所有程序")allApps=true;
+        if(s==L"规则编号")hasId=true;
+        if(s==L"所有远程地址" || s==L"全部端口" || s==L"所有地址" || s==L"所有协议和端口" ||
+           s==L"所有应用" || s==L"所有程序")allRange=true;
+        if(s==L"等待确认" || s==L"计时不可用" || s==L"即将解除" || (s.size()<=4 && s.ends_with(L" 秒")))countdown=s;
         if(s==L"Test read failure")warning=r;
         if(s.starts_with(L"精确路径筛选"))exact=r;
     }
@@ -41,6 +75,7 @@ struct TestCanvas {
 #define Canvas TestCanvas
 #include "../src/ui.h"
 #undef Canvas
+#include "rule-fixture.h"
 
 namespace {
 using namespace icm;
@@ -49,12 +84,24 @@ struct Failure { const char* condition; int line; };
 struct Fixtures {
     std::vector<Connection> rows;
     std::vector<Rule> rules;
-    unsigned scans{}, requests{};
+    unsigned scans{}, requests{},ruleReads{};
+    ULONGLONG now{300000},deadline{360000};
+    bool shift{};
+    bool noMemory{};
+    bool failProjection{};
+    HANDLE secondary{};
+    DWORD secondaryCode{};
+    DWORD exitCode{};
+    unsigned refreshTimers{};
     UINT_PTR latestTimer{};
     bool denyRefreshTimer{},denyNoticeTimer{};
+    bool denyPaintTimer{},denyFont{};
+    unsigned invalidations{},fontCreates{},fontDeletes{};
+    RECT client{0,0,1180,746};
+    UINT dpi=96;
     HWND sendingTray{};
     unsigned receivedInspects{};
-    wstring error, editText;
+    wstring error, editText, clipboard;
     Window* reentrant{};
     std::function<void(Window&,int)> beforeRulesReturn;
     void (*duringLaunch)(Window&){};
@@ -67,11 +114,13 @@ struct Fixtures {
 
 UINT_PTR noTimer(HWND,UINT_PTR id,UINT,TIMERPROC) {
     fixture.latestTimer=id;
+    if(id==1)++fixture.refreshTimers;
+    if(id==4 && fixture.denyPaintTimer)return 0;
     if(id>4 && fixture.denyNoticeTimer)return 0;
     return id==1 && fixture.denyRefreshTimer ? 0 : id;
 }
 BOOL noKill(HWND,UINT_PTR) { return TRUE; }
-SHORT noKey(int) { return 0; }
+SHORT noKey(int key) { return key==VK_SHIFT && fixture.shift ? -1 : 0; }
 void changeText(HWND h,LPCWSTR text) {
     if(!h)return;
     fixture.editText=text;
@@ -81,6 +130,7 @@ void changeText(HWND h,LPCWSTR text) {
 }
 
 #define SetTimer noTimer
+#define pauseClockMs() fixture.now
 #define KillTimer noKill
 #define FindWindowW(cls,title) fixture.sendingTray
 #define GetWindowThreadProcessId(h,owner) (*(owner)=100u,1u)
@@ -97,12 +147,44 @@ void changeText(HWND h,LPCWSTR text) {
 #define IsIconic(h) FALSE
 #define SetForegroundWindow(h) ((void)0)
 #define GetKeyState noKey
-#define GetExitCodeProcess(h,p) (*(p)=0)
+#define GetExitCodeProcess(h,p) (*(p)=((h)==fixture.secondary?fixture.secondaryCode:fixture.exitCode))
+#define UpdateWindow(h) reinterpret_cast<Window*>(h)->onMessage(WM_PAINT,0,0)
+#define InvalidateRect(h,r,b) (++fixture.invalidations)
+#define GetClientRect(h,r) (*(r)=fixture.client)
+#define GetDpiForWindow(h) fixture.dpi
+#define CreateFontW(...) (++fixture.fontCreates,fixture.denyFont?nullptr:reinterpret_cast<HFONT>(uintptr_t(fixture.fontCreates)))
+#define DeleteObject(h) (++fixture.fontDeletes)
+#define SendMessageW(...) ((void)0)
+#define OpenClipboard(h) TRUE
+#define EmptyClipboard() TRUE
+#define SetClipboardData(format,data) captureCopy(data)
+#define CloseClipboard() ((void)0)
+static HANDLE captureCopy(HANDLE data){
+    auto value=static_cast<const wchar_t*>(GlobalLock(data));
+    CHECK(value);
+    fixture.clipboard=value;
+    GlobalUnlock(data);
+    GlobalFree(data);
+    return reinterpret_cast<HANDLE>(1);
+}
 #define BeginPaint(h,ps) ((void)(ps))
 #define EndPaint(h,ps) ((void)(ps))
 #define DestroyWindow(h) ((void)0)
 #define PostQuitMessage(code) ((void)0)
+#define project(...) (fixture.failProjection?throw std::bad_alloc{}:project(__VA_ARGS__))
 #include "../src/ui.cpp"
+#undef project
+#undef SendMessageW
+#undef DeleteObject
+#undef CreateFontW
+#undef GetDpiForWindow
+#undef GetClientRect
+#undef InvalidateRect
+#undef UpdateWindow
+#undef CloseClipboard
+#undef SetClipboardData
+#undef EmptyClipboard
+#undef OpenClipboard
 #undef PostQuitMessage
 #undef DestroyWindow
 #undef EndPaint
@@ -126,16 +208,20 @@ void changeText(HWND h,LPCWSTR text) {
 #undef KillTimer
 #undef SetTimer
 #include "../src/paint.cpp"
+#undef pauseClockMs
 
 namespace icm {
-bool receiveInspect(WPARAM,LPARAM,wstring& path,HWND sender) {
-    if(!sender || sender!=fixture.sendingTray)return false;
+ULONGLONG readPauseDeadline(const Job&) { return fixture.deadline; }
+LRESULT receiveInspect(WPARAM,LPARAM request,wstring& path,HWND sender,bool closing) {
+    if(!sender || sender!=fixture.sendingTray)return FALSE;
+    if(closing)return request?openUnavailable:FALSE;
     ++fixture.receivedInspects;
     path=L"C:\\Example\\Demo.exe";
     return true;
 }
 std::vector<Connection> scanForDisplay(wstring& error) {
     ++fixture.scans;
+    if(fixture.noMemory)throw std::bad_alloc{};
     if(fixture.reentrant && fixture.repeatInspects){
         --fixture.repeatInspects;
         fixture.reentrant->show(L"C:\\Example\\Demo.exe");
@@ -145,12 +231,14 @@ std::vector<Connection> scanForDisplay(wstring& error) {
 }
 void releaseDisplayCache() {}
 std::vector<Rule> listRules(wstring& error) {
+    ++fixture.ruleReads;
+    if(fixture.noMemory)throw std::bad_alloc{};
     if(fixture.beforeRulesReturn) {
         auto action=fixture.beforeRulesReturn;
         fixture.beforeRulesReturn=nullptr;
         action(*fixture.reentrant,fixture.readMode);
         error.clear();
-        return fixture.rules;
+        return fixtureRules(fixture.rules);
     }
     if(fixture.reentrant){
         fixture.reentrant->show(L"C:\\Example\\Other.exe");
@@ -158,7 +246,7 @@ std::vector<Rule> listRules(wstring& error) {
         if(fixture.hideDuringRead)fixture.reentrant->hide();
         error=L"Rules read failure";
     }else error.clear();
-    return fixture.rules;
+    return fixtureRules(fixture.rules);
 }
 wstring launchAction(HWND,Op op,const Connection& c,const wstring&,Job& job) {
     ++fixture.requests;
@@ -212,7 +300,8 @@ void task(Window& app,unsigned i,bool running=true) {
     t.job.op=Op::Pause;
     t.job.connection=sample(i);
     t.job.process=event(); t.job.ready=event(); t.job.stop=event();
-    t.since=running?GetTickCount64():0;
+    t.active=running;
+    t.deadline=running?fixture.deadline:0;
 }
 void paint(Window& app) { CHECK(app.render() && app.g.end()); }
 void setup(Window& app,Page page=Connections,unsigned n=32) {
@@ -262,6 +351,7 @@ void inspectDuringShutdown() {
     CHECK(!app.hidden && fixture.receivedInspects==1 && fixture.scans==2);
     app.onMessage(WM_APP+11,0,0);
     CHECK(app.closing && !app.onMessage(WM_COPYDATA,0,0));
+    CHECK(app.onMessage(WM_COPYDATA,0,1)==openUnavailable);
     CHECK(app.onMessage(WM_APP+10,1,0)==openUnavailable && !app.lastOpenRequest);
     CHECK(fixture.receivedInspects==1 && fixture.scans==2);
 }
@@ -397,10 +487,32 @@ void editTakesFocus() {
     }
 }
 
+void editTabTraversal() {
+    for(Page page:{Connections,Processes})for(bool filled:{false,true})for(bool reverse:{false,true}){
+        Window app;
+        setup(app,page);
+        app.edit=reinterpret_cast<HWND>(&app);
+        if(filled)changeText(app.edit,L"Demo");
+        app.focus=Row+1;
+        app.onMessage(WM_COMMAND,MAKEWPARAM(0,EN_SETFOCUS),reinterpret_cast<LPARAM>(app.edit));
+        paint(app);
+        CHECK(app.editing && app.focus==Nil);
+        fixture.shift=reverse;
+        app.key(VK_TAB);
+        app.onMessage(WM_COMMAND,MAKEWPARAM(0,EN_KILLFOCUS),reinterpret_cast<LPARAM>(app.edit));
+        paint(app);
+        const int expected=reverse?Refresh:filled?Clear:page==Connections?Filter:Row;
+        CHECK(app.focus==expected && !app.detail);
+        fixture.shift=!reverse;
+        app.key(VK_TAB);
+        CHECK(app.focus==Search);
+    }
+}
+
 void failedFrameInput() {
     // A failed EndDraw can leave the old pixels on screen after render()
     // has already built all controls for the next frame.
-    for(auto fault:{TestCanvas::End,TestCanvas::Attach,TestCanvas::Begin})
+    for(auto fault:{TestCanvas::End,TestCanvas::Attach,TestCanvas::Begin,TestCanvas::Allocation})
     for(bool mouse:{true,false}) {
         Window app;
         setup(app);
@@ -415,6 +527,7 @@ void failedFrameInput() {
         if(mouse)app.onMessage(WM_LBUTTONUP,0,button);
         else app.key(VK_RETURN);
         CHECK(!fixture.requests && app.detail && app.paintFailures==1);
+        CHECK(app.g.starts==app.g.ends && !app.g.clips);
         CHECK(app.hits.empty() && !app.pressed && !app.focus);
         app.g.fault=TestCanvas::None;
         app.onMessage(WM_PAINT,0,0);
@@ -426,7 +539,7 @@ void failedFrameInput() {
 }
 
 void failedPatchInput() {
-    for(auto fault:{TestCanvas::Begin,TestCanvas::End})for(Page page:{Connections,Processes}){
+    for(auto fault:{TestCanvas::Begin,TestCanvas::End,TestCanvas::Allocation})for(Page page:{Connections,Processes}){
         Window app;
         setup(app,page);
         const auto point=position(app,Row);
@@ -435,6 +548,7 @@ void failedPatchInput() {
         app.g.fault=fault;
         app.onMessage(WM_TIMER,1,0);
         CHECK(app.paintFailures==1 && app.count()==31);
+        CHECK(!app.scanFailures && !app.g.retained && !app.g.clips && app.g.starts==app.g.ends);
         auto click=[&]{
             app.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,point);
             app.onMessage(WM_LBUTTONUP,0,point);
@@ -447,6 +561,12 @@ void failedPatchInput() {
         click();
         CHECK(app.detail && app.chosen.pid==101);
     }
+    // Also exercise a timestamp-only update. The footer owns a separate clip.
+    Window app;setup(app);
+    app.g.fault=TestCanvas::Allocation;
+    app.refresh(true);
+    CHECK(app.paintFailures==1 && !app.scanFailures && !app.g.retained && app.hits.empty());
+    CHECK(!app.g.clips && app.g.starts==app.g.ends);
 }
 
 void mousePairs() {
@@ -1129,6 +1249,455 @@ void delayedRules() {
     CHECK(!app.detail && app.count()==1 && app.rules.front().id==L"B");
 }
 
+void ruleDetailDuringRead() {
+    for(int change=0;change<5;++change){
+        Window app;
+        setup(app,Rules);
+        fixture.reentrant=&app;
+        fixture.beforeRulesReturn=[=](Window& w,int){
+            CHECK(w.loading);
+            paint(w);
+            const auto point=position(w,Row+1);
+            CHECK(point);
+            w.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,point);
+            w.onMessage(WM_LBUTTONUP,0,point);
+            paint(w);
+            CHECK(w.detail && w.selected.id==L"B" && !position(w,DeleteRule));
+            w.activate(Op::Remove);
+            CHECK(!fixture.requests);
+            if(change==1)fixture.rules.pop_back();
+            if(change==2)fixture.rules.back().customScope=true;
+            if(change==3)fixture.rules.back().port=8080;
+            if(change==4)fixture.rules.front().id=L"B";
+        };
+        app.key(VK_F5);
+        paint(app);
+        CHECK(!app.loading && app.detail==(change==0));
+        CHECK(app.hasControl(DeleteRule)==(change==0));
+        CHECK(!change || (!app.toast.empty() && !fixture.requests));
+    }
+}
+
+void temporaryRuleReads() {
+    for(bool dialog:{false,true}){
+        Window app;
+        setup(app,Rules);
+        task(app,0,false);
+        paint(app);
+        if(dialog)app.choose(Row+1);
+        const auto initial=fixture.ruleReads;
+        signalJob(app,app.tasks[0].job.ready);
+        paint(app);
+        CHECK(fixture.ruleReads==initial && app.detail==dialog && !app.rulesDirty);
+        if(!dialog)app.choose(Row);
+        signalJob(app,app.tasks[0].job.process);
+        paint(app);
+        CHECK(app.tasks.empty() && app.detail==dialog && fixture.ruleReads==initial);
+        if(dialog)app.key(VK_ESCAPE);
+        CHECK(fixture.ruleReads==initial);
+        app.key(VK_F5);
+        CHECK(fixture.ruleReads==initial+1);
+        task(app,1);
+        app.pending=event();
+        fixture.rules.pop_back();
+        CHECK(SetEvent(app.pending));
+        signalJob(app,app.tasks[0].job.process);
+        CHECK(fixture.ruleReads==initial+2 && app.count()==1);
+    }
+}
+
+void snapshotMemoryRecovery() {
+    {
+        Window app;setup(app,Rules);
+        fixture.noMemory=true;
+        app.key(VK_F5);
+        CHECK(!app.loading && !app.error.empty() && !app.count() && app.scanFailures==1);
+        fixture.noMemory=false;
+        app.key(VK_F5);
+        CHECK(app.error.empty() && app.count()==2);
+    }
+    for(Page page:{Connections,Processes}){
+        Window app;
+        setup(app,page);
+        const auto previous=app.source;
+        const auto stamp=app.lastUpdate;
+        fixture.noMemory=true;
+        for(bool periodic:{true,false}){
+            app.refresh(periodic);
+            CHECK(!app.loading && app.source==previous && app.count()==32);
+            CHECK(!app.error.empty() && app.lastUpdate==stamp);
+        }
+        CHECK(app.scanFailures==2);
+        app.go(page==Connections?Processes:Connections);
+        CHECK(app.count()==32 && !app.error.empty());
+        app.show(L"C:\\Other\\Other.exe");
+        CHECK(app.count()==0 && app.source==previous && !app.error.empty());
+        fixture.noMemory=false;
+        fixture.rows.resize(1);
+        app.show(fixture.rows[0].path());
+        CHECK(app.error.empty() && app.source.size()==1 && app.count()==1);
+    }
+}
+
+void duplicateRuleIds() {
+    for(bool custom:{false,true}){
+        Window app;setup(app,Rules);
+        fixture.rules[1].id=fixture.rules[0].id;
+        fixture.rules[1].customScope=custom;
+        app.refresh();
+        for(int i=0;i<2;++i){
+            paint(app);
+            CHECK(app.rules[i].duplicateId && app.rules[i].readOnly());
+            app.choose(Row+i);paint(app);
+            CHECK(!position(app,DeleteRule) && position(app,ClipRuleName));
+            app.activate(Op::Remove);
+            CHECK(!fixture.requests);
+            app.choose(ClipRuleName);
+            CHECK(fixture.clipboard==ruleNamePrefix+app.selected.id);
+            app.closeDialog();
+        }
+        fixture.rules.pop_back();
+        app.refresh();paint(app);
+        app.choose(Row);paint(app);
+        CHECK(!app.selected.readOnly() && position(app,DeleteRule));
+    }
+}
+
+void projectionRecovery() {
+    for(Page page:{Connections,Processes})for(bool partial:{false,true}){
+        Window app;setup(app,page);
+        if(partial)fixture.error=L"Test read failure";
+        app.refresh();
+        app.frozen=true;
+        const auto stamp=app.lastUpdate;
+        const auto scans=fixture.scans;
+        fixture.failProjection=true;
+        app.query=L"Dem";app.rebuild();paint(app);
+        CHECK(!app.count() && app.g.projectionWarning && !position(app,Row));
+        CHECK(app.error==fixture.error && app.source.size()==32);
+        fixture.failProjection=false;
+        app.query=L"Demo";app.rebuild();paint(app);
+        CHECK(app.count()==32 && !app.g.projectionWarning && fixture.scans==scans);
+        CHECK(app.error==fixture.error && app.lastUpdate==stamp && (width(app.g.warning)>0)==partial);
+        fixture.failProjection=true;
+        app.rebuild();paint(app);
+        fixture.failProjection=false;app.frozen=false;
+        app.refresh(true);paint(app);
+        CHECK(app.count()==32 && !app.g.projectionWarning && app.error==fixture.error);
+    }
+}
+
+void smallerSnapshot() {
+    for(Page page:{Connections,Processes}){
+        Window app;setup(app,page,24);
+        app.source.reserve(100000);
+        app.focus=Row+2;
+        const auto before=position(app,app.focus);
+        const auto capacity=fixture.rows.capacity();
+        for(int i=0;i<100;++i)app.refresh(true);
+        CHECK(app.source.capacity()<=2*capacity && app.source==fixture.rows);
+        CHECK(before && app.focus==Row+2 && position(app,app.focus)==before && app.count()==24);
+        app.key(VK_RETURN);
+        CHECK(app.detail && app.chosen.pid==102);
+    }
+}
+
+void paintTimerRecovery() {
+    for(Page page:{Connections,Processes,Rules,Settings}){
+        Window app;setup(app,page);
+        app.win=reinterpret_cast<HWND>(&app);app.frozen=true;
+        fixture.denyPaintTimer=true;
+        app.g.fault=TestCanvas::Allocation;
+        app.onMessage(WM_PAINT,0,0);
+        const auto due=app.paintDeadline;
+        const auto before=fixture.invalidations;
+        CHECK(due && app.hits.empty() && app.paintWait(due-7)==7);
+        CHECK(fixture.invalidations==before && app.paintWait(due)==INFINITE);
+        CHECK(!app.paintDeadline && fixture.invalidations==before+1);
+        app.g.fault=TestCanvas::None;app.onMessage(WM_PAINT,0,0);
+        CHECK(!app.hits.empty() && app.paintWait(due+100)==INFINITE);
+        CHECK(fixture.invalidations==before+1);
+        app.g.fault=TestCanvas::Begin;app.onMessage(WM_PAINT,0,0);
+        CHECK(app.paintDeadline);
+        app.g.fault=TestCanvas::None;app.onMessage(WM_PAINT,0,0);
+        CHECK(!app.paintDeadline);
+    }
+}
+void resizeFont() {
+    Window app;setup(app);
+    app.win=app.edit=reinterpret_cast<HWND>(&app);
+    for(UINT dpi:{96u,144u,192u}){
+        fixture.dpi=dpi;fixture.client.bottom=1600;
+        const auto before=fixture.fontCreates;
+        for(int i=0;i<500;++i){
+            fixture.client.right=2400+i;
+            app.onMessage(WM_SIZE,SIZE_RESTORED,0);
+        }
+        CHECK(fixture.fontCreates==before+1 && fixture.fontDeletes==before);
+    }
+    const auto original=app.font;
+    fixture.denyFont=true;fixture.dpi=96;app.resize();
+    CHECK(original && app.font==original && fixture.fontDeletes==2 && app.fontHeight==30);
+    fixture.denyFont=false;app.resize();
+    CHECK(app.font!=original && app.fontHeight==15 && fixture.fontDeletes==3);
+}
+#ifdef ICM_TEST_ALLOCATIONS
+void lowMemoryInput() {
+    for(Page page:{Connections,Processes,Rules,Settings}){
+        Window app;setup(app,page);
+        const auto focus=app.focus;
+        denyNext=true;
+        app.key(VK_TAB);fixture.shift=true;app.key(VK_TAB);
+        const bool noAllocation=denyNext;denyNext=false;
+        CHECK(noAllocation && app.focus!=focus);
+        if(page==Settings)continue;
+        const auto point=position(app,Row);
+        app.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,point);
+        denyNext=true;app.onMessage(WM_LBUTTONUP,0,point);
+        CHECK(!denyNext && !app.detail && app.hits.empty() && !fixture.requests);
+        paint(app);app.choose(Row);
+        CHECK(app.detail);
+    }
+    for(Page page:{Connections,Processes})for(bool manual:{false,true}){
+        Window app;setup(app,page);
+        app.edit=reinterpret_cast<HWND>(&app);
+        fixture.editText=L"this-will-never-match";
+        denyNext=true;
+        app.onMessage(WM_COMMAND,MAKEWPARAM(0,EN_CHANGE),reinterpret_cast<LPARAM>(app.edit));
+        CHECK(!denyNext && !app.count() && app.hits.empty() && app.pendingEdit);
+        paint(app);CHECK(!position(app,Row) && app.g.projectionWarning);
+        if(manual)app.key(VK_F5);else app.refresh(true);
+        paint(app);
+        CHECK(!app.pendingEdit && !app.g.projectionWarning && app.query==fixture.editText && !app.count());
+        changeText(app.edit,L"Demo");paint(app);CHECK(app.count()==32);
+    }
+}
+void lowMemoryLaunch() {
+    for(int mode:{0,1,2}){
+        Window app;setup(app);app.choose(Row);paint(app);
+        fixture.reentrant=&app;
+        fixture.duringLaunch=[](Window&){};
+        if(mode==1)app.tasks.reserve(1);
+        if(mode==2)fixture.duringLaunch=[](Window&){denyNext=true;};
+        else denyNext=true;
+        app.choose(Pause);
+        CHECK(!denyNext && !app.launching);
+        if(mode!=2){
+            CHECK(app.detail && !app.awaitingConfirmation() && app.tasks.empty());
+            CHECK(fixture.requests==unsigned(mode==1) && app.jobFailures==1);
+            fixture.duringLaunch=[](Window&){};
+            app.choose(Pause);
+        }
+        CHECK(!app.detail && app.tasks.size()==1 && app.tasks[0].job.process);
+        signalJob(app,app.tasks[0].job.process);
+        CHECK(app.tasks.empty() && !app.awaitingConfirmation());
+    }
+}
+#endif
+
+void managementCompletion() {
+    for(int action:{Terminate,Program,FetchRules})for(DWORD code:{0ul,1ul,2ul})
+    for(bool detail:{false,true}){
+        Window app;setup(app,action==FetchRules?Rules:Connections);
+        if(action==FetchRules)app.error=L"Test read failure";
+        else app.choose(Row);
+        paint(app);
+        fixture.reentrant=&app;
+        fixture.duringLaunch=[](Window&){};
+        app.choose(action);
+        fixture.reentrant=nullptr;
+        CHECK(app.pending);
+        if(app.page!=Rules)app.go(Rules);
+        paint(app);
+        if(detail){app.choose(Row);paint(app);}
+        const auto reads=fixture.ruleReads;
+        fixture.exitCode=code;
+        signalJob(app,app.pending);
+        paint(app);
+        const bool changed=action==FetchRules || (action==Program && code!=2);
+        CHECK(app.rulesDirty==(changed && detail));
+        CHECK(fixture.ruleReads==reads+unsigned(changed&&!detail));
+        if(action==FetchRules)CHECK(app.toast.find(L"查看器")!=wstring::npos);
+        if(detail){
+            CHECK(bool(position(app,DeleteRule))==!changed);
+            app.closeDialog();
+        }
+        CHECK(fixture.ruleReads==reads+unsigned(changed));
+    }
+}
+
+void liveManagementReads() {
+    for(Page page:{Connections,Processes})for(bool frozen:{false,true})
+    for(auto kind:{PendingKind::Terminate,PendingKind::Viewer,PendingKind::RuleChange})
+    for(DWORD code:{0ul,1ul,2ul}){
+        Window app;setup(app,page);
+        app.frozen=frozen;
+        app.pending=event();app.pendingKind=kind;
+        fixture.exitCode=code;
+        const auto scans=fixture.scans;
+        const auto point=position(app,Row);
+        app.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,point);
+        signalJob(app,app.pending);
+        const bool refresh=!frozen && kind==PendingKind::Terminate && code==0;
+        CHECK(fixture.scans==scans+unsigned(refresh));
+        app.onMessage(WM_LBUTTONUP,0,point);
+        CHECK(app.detail==!refresh && !fixture.requests);
+        if(app.detail)CHECK(app.chosen.pid==100);
+    }
+}
+
+void simultaneousNotices() {
+    for(DWORD code:{0ul,1ul,2ul})for(bool active:{true,false}){
+        Window app;setup(app);
+        task(app,0,active);
+        fixture.secondary=app.tasks.front().job.process;
+        CHECK(SetEvent(active?fixture.secondary:app.tasks.front().job.ready));
+        app.pending=event();fixture.exitCode=code;
+        signalJob(app,app.pending);
+        CHECK(app.toast==(code==0?L"操作已完成":code==1?L"操作未完成":L"操作已取消"));
+        CHECK(app.jobFailures==unsigned(code==1) && (active?app.tasks.empty():app.tasks.front().active));
+    }
+    Window app;setup(app);
+    task(app,0);task(app,1);
+    fixture.secondary=app.tasks.front().job.process;
+    fixture.secondaryCode=1;
+    CHECK(SetEvent(fixture.secondary));
+    signalJob(app,app.tasks.back().job.process);
+    CHECK(app.tasks.empty() && app.jobFailures==1 && app.toast.find(L"异常退出")!=wstring::npos);
+}
+
+void stableRuleSelection() {
+    for(DWORD code:{0ul,1ul,2ul})for(bool keyboard:{false,true})for(bool redraw:{false,true})
+    for(auto kind:{PendingKind::Terminate,PendingKind::RuleChange}){
+        if(kind==PendingKind::RuleChange && code!=2)continue;
+        Window app;setup(app,Rules);
+        app.pending=event();app.pendingKind=kind;fixture.exitCode=code;
+        const auto reads=fixture.ruleReads;
+        const auto point=position(app,Row);
+        if(keyboard)app.key(VK_DOWN);else app.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,point);
+        signalJob(app,app.pending);
+        if(redraw)paint(app);
+        if(keyboard)app.key(VK_RETURN);else app.onMessage(WM_LBUTTONUP,0,point);
+        CHECK(app.detail && app.selected.id==L"A" && fixture.ruleReads==reads && !fixture.requests);
+    }
+}
+void jobNoticeLifetime() {
+    for(Page page:{Connections,Processes,Rules}){
+        Window app;setup(app,page);
+        task(app,0);task(app,1,false);
+        CHECK(SetEvent(app.tasks[0].job.process));
+        signalJob(app,app.tasks[1].job.ready);
+        CHECK(app.tasks.size()==1 && app.tasks[0].active);
+        CHECK(app.toast.find(L"已生效")!=wstring::npos && app.toast.find(L"已解除")!=wstring::npos);
+    }
+    for(DWORD code:{1ul,2ul})for(bool redraw:{false,true}){
+        Window app;setup(app);task(app,0);
+        app.pending=event();fixture.exitCode=code;fixture.secondary=app.tasks[0].job.process;
+        signalJob(app,app.pending);
+        const auto timer=app.noticeTimer;
+        if(redraw)paint(app);
+        signalJob(app,fixture.secondary);
+        CHECK(app.tasks.empty() && app.toast==(code==1?L"操作未完成":L"操作已取消"));
+        CHECK(timer==app.noticeTimer);
+        app.onMessage(WM_TIMER,timer,0);
+        task(app,1,false);signalJob(app,app.tasks[0].job.ready);
+        CHECK(app.toast.find(L"已临时阻断")!=wstring::npos);
+    }
+}
+void temporaryLiveReads() {
+    for(Page page:{Connections,Processes})for(bool frozen:{false,true}){
+        Window app;setup(app,page);
+        app.frozen=frozen;
+        app.setPeriod();
+        const auto scans=fixture.scans, timers=fixture.refreshTimers;
+        task(app,0,false);
+        signalJob(app,app.tasks[0].job.ready);
+        paint(app);
+        CHECK(app.temporary(sample(0))==0 && fixture.scans==scans);
+        signalJob(app,app.tasks[0].job.process);
+        paint(app);
+        CHECK(app.temporary(sample(0))<0 && fixture.scans==scans && fixture.refreshTimers==timers);
+        app.onMessage(WM_TIMER,tick,0);
+        CHECK(fixture.scans==scans+unsigned(!frozen));
+        app.key(VK_F5);
+        CHECK(fixture.scans==scans+unsigned(!frozen)+1);
+    }
+}
+
+void confirmAcrossPages() {
+    for(Page page:{Connections,Processes,Rules})for(int vk:{VK_RETURN,VK_SPACE})
+    for(bool tab:{false,true})
+    for(bool fail:{false,true})for(bool down:{false,true}){
+        Window app;setup(app,page);
+        if(page==Rules){
+            for(int i=2;i<32;++i){
+                auto row=fixture.rules.front();
+                row.id=to_wstring(i);
+                fixture.rules.push_back(row);
+            }
+            app.refresh();paint(app);
+        }
+        app.win=reinterpret_cast<HWND>(&app);
+        if(!down){app.key(VK_NEXT);paint(app);}
+        app.focus=Row+(down?app.capacity-1:0);
+        app.key(down?VK_DOWN:VK_UP);
+        CHECK(app.hits.empty() && app.focus>=Row);
+        const auto pos=app.offset+app.focus-Row+(tab?(down?1:-1):0);
+        if(fail)app.g.fault=TestCanvas::End;
+        if(tab){fixture.shift=!down;app.key(VK_TAB);}
+        app.key(vk);
+        CHECK(app.detail==!fail && !fixture.requests);
+        if(fail){CHECK(!app.focus && app.hits.empty());continue;}
+        if(page==Rules)CHECK(app.selected.id==app.rules[pos].id);
+        else CHECK(app.chosen==app.source[page==Connections?app.view.rows[pos]:app.view.groups[pos].first]);
+    }
+}
+
+void countdownDeadline() {
+    Window app;
+    setup(app,Rules);
+    task(app,0,false);
+    paint(app);
+    CHECK(!app.nextCountdown && app.g.countdown==L"等待确认");
+    CHECK(SetEvent(app.tasks[0].job.ready));
+    fixture.now+=10000; // The helper's timeout has already been running.
+    app.checkJobs();
+    paint(app);
+    CHECK(app.g.countdown==L"50 秒" && app.countdownWait(fixture.now)==1000);
+    fixture.now+=250;
+    CHECK(app.countdownWait(fixture.now)==750);
+    fixture.now+=750;
+    CHECK(app.countdownWait(fixture.now)==INFINITE && !app.nextCountdown);
+    paint(app);
+    CHECK(app.g.countdown==L"49 秒");
+    app.choose(Row);
+    paint(app);
+    CHECK(!app.nextCountdown && app.hasControl(Resume));
+    app.key(VK_ESCAPE);
+    fixture.rules.resize(40,fixture.rules.front());
+    app.key(VK_F5);
+    paint(app);
+    app.key(VK_NEXT);
+    paint(app);
+    CHECK(app.offset>0 && !app.nextCountdown);
+    app.key(VK_PRIOR);
+    fixture.now=fixture.deadline-1;
+    paint(app);
+    CHECK(app.g.countdown==L"1 秒" && app.countdownWait(fixture.now)==1);
+    fixture.now=fixture.deadline;
+    paint(app);
+    CHECK(app.g.countdown==L"即将解除" && !app.nextCountdown);
+    signalJob(app,app.tasks.front().job.process);
+    task(app,1,false);
+    fixture.deadline=0; // Timing unavailable, the stop event remains usable.
+    signalJob(app,app.tasks[0].job.ready);
+    paint(app);
+    CHECK(app.g.countdown==L"计时不可用" && !app.nextCountdown);
+    app.choose(Row);
+    paint(app);
+    CHECK(app.hasControl(Resume));
+}
+
 void frozenSnapshot() {
     Window app;
     setup(app,Connections,3);
@@ -1266,6 +1835,15 @@ void reusedPid() {
 }
 
 void externalRuleScope() {
+    for(bool restricted:{false,true}){
+        Window ruleWindow;setup(ruleWindow,Rules);
+        fixture.rules={{L"scoped",L"",L"203.0.113.8",0,0,true,restricted}};
+        ruleWindow.refresh();paint(ruleWindow);
+        CHECK(ruleWindow.g.restrictedPath==restricted && ruleWindow.g.allApps!=restricted);
+        ruleWindow.choose(Row);paint(ruleWindow);
+        CHECK(ruleWindow.g.restrictedPath==restricted && ruleWindow.g.allApps!=restricted);
+        CHECK(ruleWindow.hasControl(DeleteRule)!=restricted && !ruleWindow.hasControl(ClipPath));
+    }
     Window app;
     setup(app,Rules);
     fixture.rules.front().customScope=true;
@@ -1278,7 +1856,7 @@ void externalRuleScope() {
     CHECK(app.count()==2 && app.g.readOnlyBadge==2);
     app.choose(Row);
     paint(app);
-    CHECK(app.detail && app.selected.customScope && !position(app,DeleteRule));
+    CHECK(app.detail && app.selected.customScope && !position(app,DeleteRule) && position(app,ClipRuleName));
     app.choose(DeleteRule);
     app.activate(Op::Remove);
     CHECK(!fixture.requests);
@@ -1286,9 +1864,32 @@ void externalRuleScope() {
     paint(app);
     app.choose(Row+1);
     paint(app);
-    CHECK(!app.selected.customScope && position(app,DeleteRule));
+    CHECK(!app.selected.customScope && position(app,DeleteRule) && !position(app,ClipRuleName));
     app.choose(DeleteRule);
     CHECK(fixture.requests==1 && fixture.lastOp==Op::Remove);
+}
+
+void unrepresentableScope() {
+    for(bool custom:{false,true}){
+        Window app;
+        setup(app,Rules);
+        fixture.rules={{L"unknown",L"",L"",0,0,true,custom,true}};
+        app.key(VK_F5);
+        paint(app);
+        CHECK(app.count()==1 && app.g.readOnlyBadge==1 && app.g.customRange && !app.g.allRange);
+        app.choose(Row);
+        paint(app);
+        CHECK(app.g.hasId && !app.g.allRange && !app.hasControl(DeleteRule) && !app.hasControl(ClipAddress));
+        app.activate(Op::Remove);
+        CHECK(!fixture.requests);
+        CHECK(app.hasControl(ClipRuleName));
+        app.choose(ClipRuleName);
+        CHECK(fixture.clipboard==L"ICM Block unknown");
+        fixture.clipboard.clear();
+        app.key(VK_ESCAPE);
+        app.choose(ClipRuleName);
+        CHECK(fixture.clipboard.empty());
+    }
 }
 
 void stateChange() {
@@ -1336,7 +1937,14 @@ int main(int argc,char** argv) {
         {"resume signal failure and retry",resumeSignalFailure},
         {"refresh timer failure and retry",failedRefreshTimer},
         {"native search focus clears prior selection",editTakesFocus},
+        {"Tab and Shift+Tab from native search",editTabTraversal},
         {"failed frame cancels pending input",failedFrameInput},
+        {"failed paint timer recovery without unrelated input",paintTimerRecovery},
+        {"reuse search font and retain it on failure",resizeFont},
+#ifdef ICM_TEST_ALLOCATIONS
+        {"allocation failure during search or selection and allocation-free tab",lowMemoryInput},
+        {"pause allocation failure before and after launch",lowMemoryLaunch},
+#endif
         {"failed incremental repaint after row replacement",failedPatchInput},
         {"pending to active dialog",dialogTransition},
         {"hidden controls and explicit reactivation",restoreHiddenKeys},
@@ -1356,7 +1964,22 @@ int main(int argc,char** argv) {
         {"last page after restoring an unchanged or shorter list",restoreLastPage},
         {"task expiration and About",taskExpiration},
         {"deferred rules refresh",delayedRules},
+        {"revalidate rule dialogs opened during enumeration",ruleDetailDuringRead},
+        {"temporary jobs do not enumerate persistent rules",temporaryRuleReads},
+        {"snapshot memory pressure, navigation and recovery",snapshotMemoryRecovery},
+        {"projection recovery preserves frozen read status",projectionRecovery},
+        {"unchanged snapshots shed oversized buffers",smallerSnapshot},
+        {"duplicate rule identities and conflict resolution",duplicateRuleIds},
+        {"management completion, cancellation and viewer notices",managementCompletion},
+        {"management completion keeps unrelated live clicks",liveManagementReads},
+        {"simultaneous management and temporary notices",simultaneousNotices},
+        {"unrelated job completions preserve rule selection",stableRuleSelection},
+        {"mixed task results and notice lifetime across event turns",jobNoticeLifetime},
+        {"temporary jobs preserve live refresh cadence",temporaryLiveReads},
+        {"cross-page confirmation, reverse traversal and failed paint",confirmAcrossPages},
+        {"late ready signal, countdown scheduling and clock loss",countdownDeadline},
         {"externally scoped rules stay visible and read-only",externalRuleScope},
+        {"unsupported scope stays visible without unrestricted labels",unrepresentableScope},
         {"frozen snapshot, F5 and exact activation",frozenSnapshot},
         {"frozen read status across pages",frozenReadStatus},
         {"partial reads, removable filters and compact layout",filterLayout},

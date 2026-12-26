@@ -49,24 +49,36 @@ int runRuleViewer(bool english) {
         const auto& rule = rules[index];
         wstring heading = txt(L"出站拦截  ", L"Outbound block  ") + to_wstring(index + 1) + L" / " + to_wstring(rules.size())
                         + (rule.enabled ? txt(L"　已启用", L"   Enabled") : txt(L"　已停用", L"   Disabled"));
-        wstring detail = txt(L"程序　", L"Program    ");
-        detail += rule.path.empty() ? txt(L"所有程序", L"All programs") : rule.path;
-        detail += txt(L"\n地址　", L"\nAddress    ");
-        detail += rule.address.empty() ? txt(L"所有远程地址", L"All remote addresses") : rule.address;
-        detail += txt(L"\n协议　", L"\nProtocol    ");
-        if (rule.port) {
-            detail += rule.protocol == 6 ? txt(L"TCP　端口 ", L"TCP    port ") : txt(L"UDP　端口 ", L"UDP    port ");
-            detail += to_wstring(rule.port);
-        } else detail += txt(L"全部协议和端口", L"All protocols and ports");
+        wstring detail;
+        if (rule.unsupportedScope) {
+            if (!rule.path.empty()) detail = txt(L"程序　", L"Program    ") + rule.path + L"\n";
+            detail += txt(L"此规则为只读。ICM 无法完整显示其范围，请在 Windows 防火墙中查看和管理。",
+                          L"Read-only. ICM cannot display the full scope. Review and manage this rule in Windows Firewall.");
+        } else {
+            detail = txt(L"程序　", L"Program    ");
+            if (!rule.path.empty()) detail += rule.path;
+            else detail += rule.allPrograms() ? txt(L"所有程序", L"All programs")
+                                              : txt(L"未指定路径", L"No program path specified");
+            detail += txt(L"\n地址　", L"\nAddress    ");
+            detail += rule.address.empty() ? txt(L"所有远程地址", L"All remote addresses") : rule.address;
+            detail += txt(L"\n协议　", L"\nProtocol    ");
+            if (rule.port) {
+                detail += rule.protocol == 6 ? txt(L"TCP　端口 ", L"TCP    port ") : txt(L"UDP　端口 ", L"UDP    port ");
+                detail += to_wstring(rule.port);
+            } else detail += txt(L"全部协议和端口", L"All protocols and ports");
+            if (rule.customScope) detail += txt(
+                L"\n\n此规则有额外限制，请在 Windows 防火墙中查看和管理。",
+                L"\n\nThis rule has additional restrictions. Review and manage it in Windows Firewall.");
+        }
+        if (rule.duplicateId) detail += txt(
+            L"\n\n多个规则使用同一编号。此项只读，请在 Windows 防火墙中核对。",
+            L"\n\nMultiple rules share this ID. This entry is read-only. Check Windows Firewall.");
         detail += txt(L"\n\n编号　", L"\n\nID    ") + rule.id;
-        if (rule.customScope) detail += txt(
-            L"\n\n此规则有额外限制，请在 Windows 防火墙中查看和管理。",
-            L"\n\nThis rule has additional restrictions. Review and manage it in Windows Firewall.");
         TASKDIALOG_BUTTON buttons[3]{};
         unsigned count = 0;
         if (index > 0) buttons[count++] = {previous, txt(L"上一条", L"Previous")};
         if (index + 1 < rules.size()) buttons[count++] = {next, txt(L"下一条", L"Next")};
-        if (!rule.customScope) buttons[count++] = {remove, txt(L"解除此规则…", L"Remove this rule…")};
+        if (!rule.readOnly()) buttons[count++] = {remove, txt(L"解除此规则…", L"Remove this rule…")};
         TASKDIALOGCONFIG dialog{};
         dialog.cbSize = sizeof(dialog);
         dialog.pszWindowTitle = title;
@@ -85,15 +97,25 @@ int runRuleViewer(bool english) {
         }
         if (choice == previous && index > 0) --index;
         else if (choice == next && index + 1 < rules.size()) ++index;
-        else if (choice == remove && !rule.customScope) {
+        else if (choice == remove && !rule.readOnly()) {
             // Reuse the elevated action's ownership checks, explicit confirmation
             // and post-confirmation revalidation. No external arguments or IPC.
             wchar_t exe[] = L"ICM", command[] = L"--manage";
             auto operation = to_wstring(static_cast<unsigned>(Op::Remove));
             auto id = rule.id;
             wchar_t* argv[] = {exe, command, operation.data(), id.data()};
-            manage(4, argv, english);
+            const int outcome = manage(4, argv, english);
             rules = listRules(error);
+            if (outcome != 0 && error.empty()) {
+                // A cancelled or failed operation may still reorder the list.
+                // Retain the slot only if the ID vanished or became ambiguous.
+                for (std::size_t i = 0; i < rules.size(); ++i) {
+                    if (rules[i].id == id && !rules[i].duplicateId) {
+                        index = i;
+                        break;
+                    }
+                }
+            }
         } else return 0;
     }
     if (english) error = L"ICM could not read or display the firewall rules. Check access and try again.";

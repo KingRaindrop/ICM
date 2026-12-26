@@ -4,6 +4,8 @@
 #include "firewall.h"
 #include "model.h"
 #include "tray.h"
+#include <span>
+#include <string_view>
 #include <vector>
 
 namespace icm {
@@ -11,29 +13,39 @@ using std::wstring;
 using std::to_wstring;
 constexpr int periods[]={1,2,5,10};
 enum Page { Connections, Processes, Rules, Settings };
+enum class PendingKind { RuleChange, Terminate, Viewer };
 enum Id {
     Nil=0, Nav=10, ToTray=20, Quit, Toggle, Refresh, Clear, Search, Prev, Next,
-    DetailClose, ClipAddress, ClipPath, Terminate, Pause, Target, Program, Ip, ShowPid,
+    DetailClose, ClipAddress, ClipPath, ClipRuleName, Terminate, Pause, Target, Program, Ip, ShowPid,
     DeleteRule, Resume, ResetPid, ThemeLight, ThemeDark, CloseToast, FetchRules, About, CopyReport,
     Interval=60, Filter=70, Sort=80, Swatch=90, Row=110
 };
 static_assert(CopyReport<Interval && Sort+6<=Swatch && Swatch+accents.size()<=Row);
 struct Hit { Box region; int id; };
-struct Task { Job job; ULONGLONG since{}; };
+struct Task {
+    Job job;
+    bool active{};
+    ULONGLONG deadline{};
+};
 
 struct Window {
     HWND win{},edit{};
     WPARAM lastOpenRequest{};
     UINT_PTR noticeTimer{};
-    ULONGLONG noticeDeadline{};
+    ULONGLONG noticeDeadline{}, nextCountdown{},paintDeadline{};
+    bool importantJobNotice{},pendingEdit{};
     HFONT font{};
+    int fontHeight{};
     HBRUSH editBrush{};
     HANDLE host{},pending{};
+    PendingKind pendingKind=PendingKind::RuleChange;
     Canvas g;
     Theme t=palette(0,false);
     float w=1180,h=746,scale=1,rail{},x{},span{};
     bool darkMode{},frozen{},hidden{},closing{},detail{},editing{},descending{},loading{},rulesDirty{};
-    bool launching{},refreshFrozen{},fitRestoredRules{};
+    bool launching{},refreshFrozen{},fitRestoredRules{},projectionFailed{};
+    bool hiding{},reopen{};
+    wstring reopenPath;
     unsigned dialogSerial{};
     int accent=0,period=1,filter=0,sort=-1,offset{},capacity=1,hover{},pressed{},focus{},wheel{};
     int countBeforeHide{},savedRuleOffset{},savedRuleCapacity{};
@@ -67,9 +79,11 @@ struct Window {
     void button(int id,Box r,const wchar_t* symbol,const wstring& label,int style=0,bool enabled=true);
     void region(int id, Box r);
     [[nodiscard]] bool render();
+    void drawFrame();
     // Eligible only for an already painted live table with unchanged geometry.
     bool canPatch(bool periodic=false) const;
-    void patchTable(const std::vector<int>& changed, bool cards, bool footer);
+    void patchTable(std::span<const int> changed, bool cards, bool footer);
+    void drawPatch(std::span<const int> changed, bool cards, bool footer);
     void paintTotals(float foot,int n);
     void setHover(int id);
     void navigation();
@@ -82,11 +96,14 @@ struct Window {
     void options();
     void badge(Box r,const wstring& title,Color text,Color bg);
     void avatar(const Connection& c,float left,float y,float size);
-    void notice(wstring text);
+    void notice(std::wstring_view text,bool important=false);
     DWORD noticeWait(ULONGLONG now);
+    DWORD paintWait(ULONGLONG now);
+    DWORD countdownWait(ULONGLONG now);
     void copy(const wstring& s);
     void invalidate();
     void syncEdit();
+    bool readEdit();
     void find();
     void theme();
     void refresh(bool periodic=false);
@@ -103,7 +120,7 @@ struct Window {
     void go(Page newPage,const Connection* process=nullptr,wstring path={});
     void activate(Op op);
     bool awaitingConfirmation() const;
-    bool finishLaunch(const wstring& why);
+    bool finishLaunch(std::wstring_view why);
     void closeDialog();
     void checkJobs();
     void key(int vk);

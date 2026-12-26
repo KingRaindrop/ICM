@@ -52,9 +52,16 @@ class Canvas {
     ComPtr<ID2D1RenderTarget> target;
     ComPtr<ID2D1SolidColorBrush> ink;
     std::map<int,ComPtr<IDWriteTextFormat>> fonts;
-    struct CachedIcon { ComPtr<ID2D1Bitmap> bitmap; unsigned long long used{},failedFrame{}; };
+    struct CachedIcon {
+        ComPtr<ID2D1Bitmap> bitmap;
+        ULONGLONG used{},failedFrame{},nextExtract{};
+        unsigned extractFailures{};
+    };
     std::map<std::wstring,CachedIcon> icons;
     unsigned long long iconUse{},fullFrame{};
+    ULONGLONG frameTime{},nextIconRetry{};
+    ULONGLONG iconClock() const;
+    void scheduleIconRetry(ULONGLONG when);
     bool fluent{},retained{},formatFailed{};
     ID2D1Brush* brush(Color c,float alpha=1);
     bool init();
@@ -63,7 +70,7 @@ public:
     bool attach(HWND win,float dpi);
     void release();
     [[nodiscard]] bool begin(Color bg);
-    bool canPatch() const { return retained && target; }
+    bool canPatch() const { return retained && target && (!nextIconRetry || iconClock()<nextIconRetry); }
     [[nodiscard]] bool beginUpdate();
     void clip(Box r);
     void unclip();
@@ -79,6 +86,9 @@ public:
     void logo(Box r,Color primary);
 #ifdef ICM_PREVIEW
     bool failNextBrush{},failNextFormat{},failNextIcon{};
+    ULONGLONG iconTestTime{};
+    bool failExtraction{};
+    unsigned extractions{};
     unsigned drawStarts{};
     ComPtr<IWICBitmap> preview;
     bool offscreen(UINT w,UINT h,float dpi=96);

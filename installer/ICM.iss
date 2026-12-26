@@ -21,6 +21,8 @@
 #endif
 #define Root "Software\" + Identity
 #define Verb "Software\Classes\exefile\shell\" + Identity
+#define InspectEN "View network connections in ICM"
+#define InspectZH "在 ICM 中查看网络连接"
 #define SetupKey Root + "\Setup"
 #define GuideHash GetSHA256OfFile("Guide.html")
 #define ProgramHash GetSHA256OfFile(Program)
@@ -111,14 +113,14 @@ en.Start=Start menu shortcut
 zh.Start=开始菜单快捷方式
 en.RightClick=Explorer menu for .exe files
 zh.RightClick=程序文件右键菜单
-en.Inspect=View network connections in ICM
-zh.Inspect=在 ICM 中查看网络连接
+en.Inspect={#InspectEN}
+zh.Inspect={#InspectZH}
 en.Downgrade=A newer version of ICM is installed. Setup will exit without changing it.
 zh.Downgrade=已安装更高版本的 ICM。为防止意外降级，安装已停止。
 en.FolderConflict=Choose an empty local folder. Existing installations can only be updated in place.
 zh.FolderConflict=请选择空的本地目录。升级和修复只能使用原安装路径。
-en.Foreign=A shortcut or Explorer command already belongs to a different application. Clear that option first.
-zh.Foreign=检测到其他程序的同名快捷方式或右键命令，请取消勾选冲突的选项。
+en.Foreign=A shortcut or Explorer command has been customized or belongs to another application. Clear the conflicting option to preserve it.
+zh.Foreign=同名快捷方式或右键命令已被修改或属于其他程序。请取消勾选冲突的选项以保留原内容。
 en.Broken=Setup could not verify the installation record. Please check Apps in Windows Settings.
 zh.Broken=无法核实已有安装记录。请在 Windows 设置的应用列表中检查 ICM。
 en.NoDisk=Check that this location is accessible and there is sufficient disk space.
@@ -164,8 +166,8 @@ Filename: "{app}\ICM.test.ini"; Section: "State"; Key: "GuideSHA256"; String: "{
 Type: files; Name: "{app}\ICM.test.ini"
 #else
 [Icons]
-Name: "{userdesktop}\{#Identity}"; Filename: "{app}\ICM.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Flags: uninsneveruninstall
-Name: "{userprograms}\{#Identity}"; Filename: "{app}\ICM.exe"; WorkingDir: "{app}"; Tasks: startmenu; Flags: uninsneveruninstall
+Name: "{userdesktop}\{#Identity}"; Filename: "{app}\ICM.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: CreateDesktopLink; AfterInstall: CreatedDesktopLink; Flags: uninsneveruninstall
+Name: "{userprograms}\{#Identity}"; Filename: "{app}\ICM.exe"; WorkingDir: "{app}"; Tasks: startmenu; Check: CreateStartLink; AfterInstall: CreatedStartLink; Flags: uninsneveruninstall
 
 [Registry]
 Root: HKCU; Subkey: "{#Root}"; Flags: uninsdeletekeyifempty
@@ -175,9 +177,9 @@ Root: HKCU; Subkey: "{#SetupKey}"; ValueType: string; ValueName: "Options"; Valu
 Root: HKCU; Subkey: "{#SetupKey}"; ValueType: string; ValueName: "Version"; ValueData: "{#AppVersion}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "{#SetupKey}"; ValueType: string; ValueName: "Location"; ValueData: "{app}"; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "{#SetupKey}"; ValueType: string; ValueName: "GuideSHA256"; ValueData: "{#GuideHash}"; Components: guide; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "{#Verb}"; ValueType: string; ValueName: ""; ValueData: "{cm:Inspect}"; Tasks: contextmenu
-Root: HKCU; Subkey: "{#Verb}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\ICM.exe"",0"; Tasks: contextmenu
-Root: HKCU; Subkey: "{#Verb}\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ICM.exe"" --inspect ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "{#Verb}"; ValueType: string; ValueName: ""; ValueData: "{cm:Inspect}"; Tasks: contextmenu; Flags: createvalueifdoesntexist
+Root: HKCU; Subkey: "{#Verb}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\ICM.exe"",0"; Tasks: contextmenu; Flags: createvalueifdoesntexist
+Root: HKCU; Subkey: "{#Verb}\command"; ValueType: string; ValueName: ""; ValueData: """{app}\ICM.exe"" --inspect ""%1"""; Tasks: contextmenu; Flags: createvalueifdoesntexist
 
 #endif
 

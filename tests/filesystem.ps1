@@ -54,7 +54,7 @@ function Get-TestUninstaller {
     $path
 }
 
-function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,guide', [switch]$Reject, [switch]$RejectFolder, [switch]$Blocked, [int]$LateFailure = 0) {
+function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,guide', [switch]$Reject, [switch]$RejectFolder, [switch]$Blocked, [int]$LateFailure = 0, [switch]$GuideBusy) {
     Assert-PlainPath $root
     Assert-PlainPath $tempDir
     Assert-PlainPath $app
@@ -71,6 +71,7 @@ function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,g
         $flags += ' /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR="{0}" /TASKS=""' -f $app
         if ($Components) { $flags += " /COMPONENTS=$Components" }
         if ($LateFailure) { $flags += " /ICMLockAfterCore=$LateFailure" }
+        if ($GuideBusy) { $flags += ' /ICMGuideBusy=1' }
     } else {
         $path = Get-TestUninstaller
         $uninstallHash = (Get-FileHash -LiteralPath $path).Hash
@@ -83,6 +84,9 @@ function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,g
         $expected = if ($LateFailure -eq 1) { 'ICM restored previous ICM.exe' } else { 'ICM retained verified digest for retry: ICM.exe' }
         Assert-Check ($code -ne 0 -and $detail -match 'ICM test lock acquired after core replacement' -and
             $detail -match 'Rolling back changes' -and $detail -match $expected) "Expected a rollback after replacing the core (exit $code). See $log"
+        if ($LateFailure -eq 3) {
+            Assert-Check ($detail -match 'ICM retained post-copy identity during sharing violation') 'Exclusive read lock was not exercised'
+        }
         Write-Host "PASS  $Stage handled the post-write error with exit code $code"
     } elseif ($Blocked) {
         $refused = if ($Package) { $code -eq 7 } else { $code -ne 0 }
@@ -400,6 +404,35 @@ try {
     Assert-Marker
     Write-Host 'PASS  Optional guide restored'
 
+    foreach ($action in 'retry','edited','reselect') {
+        Invoke-FileTest "05-busy-$action" $new 'core' -GuideBusy
+        $pending = [IO.File]::ReadAllText($ini)
+        Assert-PlainPath $guide
+        Assert-Check ($pending -match "(?im)^PendingGuideSHA256=$($before[$guide])\s*$" -and
+            $pending -match "(?im)^GuideSHA256=$($before[$guide])\s*$" -and
+            $pending -match '(?im)^Components=core\s*$') 'Guide lock lost identity or changed selection'
+        if ($action -eq 'edited') {
+            [IO.File]::Delete($guide)
+            New-Fixture $guide $token
+            Invoke-FileTest '05-foreign-guide' $new -RejectFolder
+            Invoke-FileTest '05-preserve-guide' $new 'core'
+            Assert-Check ([IO.File]::ReadAllText($guide) -ceq $token) 'Edited guide was not preserved'
+            Assert-PlainPath $guide
+            [IO.File]::Delete($guide)
+        } elseif ($action -eq 'retry') {
+            Invoke-FileTest '05-retry-guide' $new 'core'
+            Assert-Contents $new.Version $false
+        }
+        if ($action -ne 'reselect') {
+            Assert-Check ([IO.File]::ReadAllText($ini) -notmatch 'GuideSHA256=') 'Unexpected retained guide identity'
+        }
+        Invoke-FileTest "05-restore-$action" $new
+        Assert-Contents $new.Version $true
+        Assert-Check ([IO.File]::ReadAllText($ini) -notmatch 'PendingGuideSHA256=') 'Guide recovery left a pending marker'
+        Assert-Marker
+    }
+    Write-Host 'PASS  Guide late locks, retry, edits and reselection'
+
     Remove-TestDigests
     Invoke-FileTest '06-uninstall' $null
     $installed = $false
@@ -408,6 +441,19 @@ try {
     Assert-Check ($left.Count -eq 1 -and $left[0].FullName -eq $marker) 'Files left behind by uninstaller'
     [IO.File]::Delete($marker)
     Write-Host 'PASS  Without digest fields uninstall retained only the sentinel'
+
+    Invoke-FileTest '06-old-for-exclusive' $old
+    $installed = $true
+    Assert-Contents $old.Version $true
+    Invoke-FileTest '06-exclusive-rollback' $new -LateFailure 3
+    Assert-Check ([IO.File]::ReadAllText($ini) -match (Get-FileHash -LiteralPath $exe).Hash) 'Lost the verified update digest'
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Exclusive rollback left a backup'
+    Test-ReplacedCore '06-exclusive-foreign' $new
+    Invoke-FileTest '06-exclusive-retry' $new
+    Assert-Contents $new.Version $true
+    Invoke-FileTest '06-exclusive-remove' $null
+    $installed = $false
+    Write-Host 'PASS  An exclusive rollback lock retained only the verified update identity and a retry succeeded'
 
     # The user can place a copy of the public guide next to a core-only install.
     # Even an exact hash match must not transfer ownership to the uninstaller.

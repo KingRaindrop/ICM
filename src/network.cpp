@@ -7,6 +7,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
@@ -73,15 +77,43 @@ std::wstring address(const void* bytes, bool v6, DWORD scope = 0) {
     return text;
 }
 
+// Adjacent sockets often share a local address. Keep just one successful
+// conversion per table, including the IPv6 scope, with no heap-backed key.
+template<bool V6>
+struct LocalAddress {
+    unsigned char bytes[V6 ? 16 : 4]{};
+    DWORD scope{};
+    wchar_t text[INET6_ADDRSTRLEN + 11]{}; // Optional '%' and ten DWORD digits.
+
+    std::wstring get(const void* src, DWORD zone = 0) {
+        if (text[0] && zone == scope && !std::memcmp(bytes, src, sizeof(bytes))) return text;
+        if (!InetNtopW(V6 ? AF_INET6 : AF_INET, src, text, INET6_ADDRSTRLEN)) {
+            text[0] = 0;
+            return {};
+        }
+        if (zone) {
+            auto pos = std::wcslen(text);
+            text[pos++] = L'%';
+            if (_ultow_s(ntohl(zone), text + pos, std::size(text) - pos, 10)) {
+                text[0] = 0;
+                return {};
+            }
+        }
+        std::memcpy(bytes, src, sizeof(bytes));
+        scope = zone;
+        return text;
+    }
+};
+
 template<bool Tcp, bool V6, class Row>
-Connection endpoint(const Row& row) {
+Connection endpoint(const Row& row, LocalAddress<V6>& local) {
     Connection c;
     c.tcp = Tcp;
     c.v6 = V6;
     c.pid = row.dwOwningPid;
     c.localPort = ntohs(static_cast<u_short>(row.dwLocalPort));
-    if constexpr (V6) c.local = address(row.ucLocalAddr, true, row.dwLocalScopeId);
-    else c.local = address(&row.dwLocalAddr, false);
+    if constexpr (V6) c.local = local.get(row.ucLocalAddr, row.dwLocalScopeId);
+    else c.local = local.get(&row.dwLocalAddr);
     if constexpr (Tcp) {
         c.state = row.dwState;
         if (c.state != MIB_TCP_STATE_LISTEN) {
@@ -131,10 +163,11 @@ DWORD visitTable(std::vector<std::byte>& buffer, unsigned onlyPid, Visitor& visi
         const auto* table = reinterpret_cast<const Table*>(buffer.data());
         if (table->dwNumEntries > (size - header) / sizeof(table->table[0]))
             return ERROR_INVALID_DATA;
+        LocalAddress<V6> local;
         for (DWORD i = 0; i < table->dwNumEntries; ++i) {
             const auto& row = table->table[i];
             if (!onlyPid || row.dwOwningPid == onlyPid) {
-                if (!visit(endpoint<Tcp, V6>(row))) break;
+                if (!visit(endpoint<Tcp, V6>(row, local))) break;
             }
         }
         return NO_ERROR;
@@ -172,6 +205,18 @@ struct ScanBuffers {
     std::unordered_map<unsigned, ProcessInfo> processes;
     unsigned long long generation{};
     size_t reserveRows{256};
+    size_t previousRows{};
+
+    void recordSize(size_t rows) {
+        // Beyond the normal 16K hint, require two consecutive large scans.
+        // Cap speculative row storage at 16 MiB and shrink on the first drop.
+        constexpr size_t maxRows = 16 * 1024 * 1024 / sizeof(Connection);
+        const auto confirmed = std::min(rows, previousRows);
+        reserveRows = confirmed > 16384
+            ? std::min(confirmed + confirmed / 8, maxRows)
+            : std::clamp<size_t>(rows + rows / 8, 64, 16384);
+        previousRows = rows;
+    }
 };
 
 std::optional<ScanBuffers>& displayCache() {
@@ -184,7 +229,13 @@ std::vector<Connection> snapshot(std::wstring& error, ScanBuffers& buffers) {
     const auto generation = ++buffers.generation;
     const auto now = GetTickCount64();
     std::vector<Connection> result;
-    result.reserve(buffers.reserveRows);
+    // The last snapshot may have been much larger. A refused hint must
+    // not prevent reading a small table that still fits in memory.
+    try {
+        result.reserve(buffers.reserveRows);
+    } catch (const std::bad_alloc&) {
+        buffers.previousRows = 0;
+    }
     unsigned table{};
     bool missingAddress{};
     struct Run {
@@ -268,15 +319,22 @@ std::vector<Connection> scanForDisplay(std::wstring& error) {
     auto& cache = displayCache();
     if (!cache) cache.emplace();
     auto& buffers = *cache;
-    auto rows = snapshot(error, buffers);
+    std::vector<Connection> rows;
+    try {
+        rows = snapshot(error, buffers);
+    } catch (const std::bad_alloc&) {
+        // The actual rows could not fit. Release incomplete process state
+        // and large scratch buffers before the UI retries with a clean cache.
+        cache.reset();
+        throw;
+    }
     std::erase_if(buffers.processes, [&](const auto& entry) {
         const auto& info = entry.second;
         return info.seen != buffers.generation || !info.birth || info.image.path().empty();
     });
-    // Leave room for a few more rows but discard large, transient spikes.
-    buffers.reserveRows = std::clamp<size_t>(rows.size() + rows.size()/8, 64, 16384);
+    buffers.recordSize(rows.size());
     if (buffers.table.capacity() > 256 * 1024 && rows.size() < buffers.table.capacity() / 128)
-        buffers.table = std::vector<std::byte>(16384);
+        cache.reset();
     return rows;
 }
 

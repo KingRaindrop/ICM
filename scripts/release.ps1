@@ -4,6 +4,7 @@ param(
     [string]$Compiler,
     [switch]$Bootstrap,
     [switch]$Test,
+    [switch]$HistoryTest,
     [switch]$FileTest,
     [switch]$WizardTest,
     [switch]$StageOnly,
@@ -14,6 +15,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\signatures.ps1"
+. "$PSScriptRoot\publication.ps1"
 if ($SelfSigned -and !$SignThumbprint) { throw '-SelfSigned requires an explicit -SignThumbprint' }
 if ($SelfSigned -and $TimestampUrl) { throw 'Pinned self-signed builds do not use a timestamp service.' }
 
@@ -45,7 +47,6 @@ $temp = Join-Path $cache 'stage'
 $dist = if ($StageOnly) { Join-Path $cache ('candidate-' + [guid]::NewGuid().ToString('N')) }
         else { Get-ICMDistribution $root }
 $tools = Join-Path $cache 'Inno7'
-$definition = Join-Path $root 'installer\ICM.iss'
 $previous = @{
     TEMP = $env:TEMP
     TMP = $env:TMP
@@ -168,17 +169,22 @@ function Find-Compiler {
     return $local
 }
 
-function Invoke-ICMBuild([switch]$Installed) {
-    if ($Installed) { & "$root\build.cmd" installed }
-    else { & "$root\build.cmd" release }
-    if ($LASTEXITCODE -ne 0) { throw "build.cmd failed with exit code $LASTEXITCODE" }
-    $exe = if ($Installed) { Join-Path $root 'build\installed\ICM.exe' } else { Join-Path $root 'build\portable\ICM.exe' }
+function Invoke-ICMBuild([switch]$Installed, [string]$Project = $root) {
+    $mode = if ($Installed) { 'installed' } else { 'release' }
+    if ($Project -eq $root) {
+        Invoke-ICMProjectBuild $mode $projectLock
+    } else {
+        # The isolated historical checkout has its own original build.cmd.
+        & "$Project\build.cmd" $mode
+        if ($LASTEXITCODE -ne 0) { throw "build.cmd failed with exit code $LASTEXITCODE" }
+    }
+    $exe = if ($Installed) { Join-Path $Project 'build\installed\ICM.exe' } else { Join-Path $Project 'build\portable\ICM.exe' }
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion -cne $env:ICM_VERSION) {
         throw "Unexpected executable version: $exe"
     }
 }
 
-function New-ICMSetup([string]$Output, [string]$Number, [string]$Tag, [switch]$FilesOnly) {
+function New-ICMSetup([string]$Output, [string]$Number, [string]$Tag, [switch]$FilesOnly, [string]$Project = $root) {
     $name = 'ICM'
     $arguments = @('-q', "-dAppVersion=$Number")
     if ($Tag) {
@@ -191,7 +197,7 @@ function New-ICMSetup([string]$Output, [string]$Number, [string]$Tag, [switch]$F
         $command = '-Sicmsign=$q{0}$q {1} $f' -f $signTool.Replace('$','$$'), ($signArguments -join ' ')
         $arguments += @('-ni', '-dICMSignRelease=1', $command)
     }
-    $arguments += @("-o$Output", $definition)
+    $arguments += @("-o$Output", (Join-Path $Project 'installer\ICM.iss'))
     $result = Join-Path $Output "$name-Setup-$Number-x64.exe"
     if (Test-Path -LiteralPath $result) { throw "Unexpected existing staged installer: $result" }
     & $iscc @arguments | Out-Host
@@ -202,13 +208,37 @@ function New-ICMSetup([string]$Output, [string]$Number, [string]$Tag, [switch]$F
     return $result
 }
 
-function Invoke-UpgradeTest([switch]$FilesOnly) {
+function Export-ICMHistory([string]$Tag) {
+    # v1.0.5 includes the original test-tag isolation and task/registry format.
+    # Do not switch the worktree or substitute current sources for missing history.
+    $commit = '0bc531917348f7b08d9d0b98acfc878a3e21b6e0'
+    $repo = & git.exe -C $root rev-parse --show-toplevel
+    if ($LASTEXITCODE -ne 0 -or !$repo) { throw '-HistoryTest requires the ICM Git repository' }
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $root "build\history-$Tag")).FullName
+    $archive = Join-Path $stage 'v1.0.5.zip'
+    $project = Join-Path $stage 'source'
+    & git.exe --no-replace-objects -C $repo archive --format=zip -o $archive $commit -- assets build.cmd ICM.rc installer src VERSION
+    if ($LASTEXITCODE -ne 0) { throw "-HistoryTest requires the local v1.0.5 source commit $commit" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $project)
+    if ((Get-Content -Raw -LiteralPath (Join-Path $project 'VERSION')).Trim() -cne '1.0.5') {
+        throw 'Unexpected historical ICM version'
+    }
+    Write-Host "Using v1.0.5 source $commit in $project"
+    return $project
+}
+
+function Invoke-UpgradeTest([switch]$FilesOnly, [switch]$Historical) {
     if ([version]$version -le [version]'0.0.1') { throw 'Upgrade testing needs a version newer than 0.0.1' }
     $parsed = [version]$version
-    $previousVersion = if ($parsed.Build -gt 0) {
+    $previousVersion = if ($Historical) {
+        if ($parsed -le [version]'1.0.5') { throw '-HistoryTest needs a version newer than 1.0.5' }
+        '1.0.5'
+    } elseif ($parsed.Build -gt 0) {
         "$($parsed.Major).$($parsed.Minor).$($parsed.Build - 1)"
     } elseif ($parsed -gt [version]'1.0.0') { '1.0.0' } else { '0.0.1' }
     $tag = [guid]::NewGuid().ToString('N')
+    $olderProject = if ($Historical) { Export-ICMHistory $tag } else { $root }
     $qaRoot = if ($FilesOnly) { Join-Path $root 'build' } else { $cache }
     $qa = Join-Path $qaRoot "qa-$tag"
     if (Test-Path -LiteralPath $qa) { throw 'Unexpected QA directory collision' }
@@ -219,8 +249,8 @@ function Invoke-UpgradeTest([switch]$FilesOnly) {
     try {
         $env:ICM_TEST_TAG = $tag
         $env:ICM_VERSION = $previousVersion
-        Invoke-ICMBuild -Installed
-        $older = New-ICMSetup $qa $previousVersion $tag -FilesOnly:$FilesOnly
+        Invoke-ICMBuild -Installed -Project $olderProject
+        $older = New-ICMSetup $qa $previousVersion $tag -FilesOnly:$FilesOnly -Project $olderProject
         $fixtures[$older] = (Get-FileHash -LiteralPath $older -Algorithm SHA256).Hash
         $env:ICM_VERSION = $version
         Invoke-ICMBuild -Installed
@@ -230,49 +260,98 @@ function Invoke-UpgradeTest([switch]$FilesOnly) {
     } finally {
         $env:ICM_TEST_TAG = $null
         $env:ICM_VERSION = $version
-        try {
-            # Never enumerate or recursively delete test output. Keep the logs
-            # and remove only the two exact, unchanged fixtures created here.
-            foreach ($number in @($previousVersion, $version)) {
-                $file = Join-Path $qa "ICMTest$tag-Setup-$number-x64.exe"
-                if (!$fixtures.ContainsKey($file) -or !(Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-                foreach ($part in @($qaRoot, $qa, $file)) {
-                    if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        throw "Unexpected link in test output: $part"
-                    }
+        # Keep logs and remove only our exact, unchanged test fixtures.
+        foreach ($number in @($previousVersion, $version)) {
+            $file = Join-Path $qa "ICMTest$tag-Setup-$number-x64.exe"
+            if (!$fixtures.ContainsKey($file) -or !(Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+            foreach ($part in @($qaRoot, $qa, $file)) {
+                if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Unexpected link in test output: $part"
                 }
-                if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $fixtures[$file]) {
-                    throw "Test package changed, preserving $file"
-                }
-                Remove-Item -LiteralPath $file
             }
-        } finally { Invoke-ICMBuild -Installed }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $fixtures[$file]) {
+                throw "Test package changed, preserving $file"
+            }
+            Remove-Item -LiteralPath $file
+        }
     }
 }
 
-function New-PortableArchive([string]$Path) {
+function New-PortableArchive([string]$Path, [string]$Executable) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::Open($Path, 'Create')
     try {
         $level = [IO.Compression.CompressionLevel]::Optimal
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, "$dist\ICM.exe", 'ICM.exe', $level)
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $Executable, 'ICM.exe', $level)
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, "$root\installer\Guide.html", 'Guide.html', $level)
     } finally { $archive.Dispose() }
 }
 
-function Remove-OldReleasePackages {
+function Get-OldReleasePackages {
     # Only exact versioned ICM package names in this dist directory.
     $pattern = '\AICM-(?:Setup-(?<v>[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})-x64\.exe|Portable-(?<v>[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})-x64\.zip)\z'
     foreach ($item in Get-ChildItem -LiteralPath $dist -File) {
         if ($item.DirectoryName -eq $dist -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
             $item.Name -cmatch $pattern -and [version]$Matches.v -lt [version]$version) {
-            Remove-Item -LiteralPath $item.FullName
+            try { $oldPackages[$item.FullName] = Get-ICMReleaseHash $item.FullName }
+            catch { Write-Warning "Keeping previous package $($item.FullName). $_" }
         }
     }
 }
 
+function Remove-OldReleasePackages {
+    foreach ($path in $oldPackages.Keys) {
+        try { Remove-ICMUnchangedFile $path $oldPackages[$path] }
+        catch { Write-Warning "Keeping previous package $path. $_" }
+    }
+}
+
+function Build-ICMReleaseProducts {
+    Write-Host "Building ICM $version, using $iscc"
+    # Each suite is independent. Try all requested suites, then gate the
+    # entire release, including the standalone portable executable.
+    $failures = @()
+    if ($WizardTest) {
+        try {
+            Invoke-ICMBuild -Installed
+            & "$root\tests\wizard.ps1" -Compiler $iscc
+        } catch { $failures += "Wizard test failed: $_" }
+    }
+    try {
+        if ($FileTest) {
+            try { Invoke-UpgradeTest -FilesOnly }
+            catch { $failures += "Filesystem test failed: $_" }
+        }
+        if ($Test) {
+            try { Invoke-UpgradeTest }
+            catch { $failures += "Installer test failed: $_" }
+        }
+        if ($HistoryTest) {
+            try { Invoke-UpgradeTest -Historical }
+            catch { $failures += "Historical installer test failed: $_" }
+        }
+    } finally {
+        # All upgrade suites share the installed output. Restore it once,
+        # even after a failed suite, before building any portable product.
+        if (!$failures.Count -or $FileTest -or $Test -or $HistoryTest) {
+            try { Invoke-ICMBuild -Installed }
+            catch { $failures += "Installed application build failed: $_" }
+        }
+    }
+    if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
+    Invoke-ICMBuild
+    if ($SignThumbprint) {
+        Set-ICMAppSignature (Join-Path $root 'build\portable\ICM.exe')
+        Set-ICMAppSignature (Join-Path $root 'build\installed\ICM.exe')
+    }
+}
+
+$projectLock = $cacheLock = $null
 Push-Location -LiteralPath $root
 try {
+    $projectBuild = Join-Path $root 'build'
+    Assert-ReleaseDirectory $projectBuild
+    $projectLock = Enter-ICMReleaseLock $projectBuild -Project
     $signatureChecks = @{}
     if ($SignThumbprint) {
         $signTool = Find-ICMSignTool
@@ -285,11 +364,13 @@ try {
             $signatureChecks.RequireTimestamp = $true
         }
     }
-    Assert-ReleaseDirectory (Join-Path $root 'build')
     Assert-ReleaseDirectory $cache
+    Assert-ICMReleaseLabel $cache
+    # stage and the portable Inno toolchain are shared across checkouts.
+    $cacheLock = Enter-ICMReleaseLock $cache
     Assert-ReleaseDirectory $temp
     Assert-ReleaseDirectory $dist
-    foreach ($path in @($cache,$temp,$dist)) { Assert-ICMReleaseLabel $path }
+    foreach ($path in @($temp,$dist)) { Assert-ICMReleaseLabel $path }
     if ($StageOnly) {
         Write-Host "Staging a candidate without modifying prior releases: $dist"
     } elseif ($dist -ne (Join-Path $root 'dist')) {
@@ -302,65 +383,41 @@ try {
     }
     $env:ICM_TEST_TAG = $null
     $env:ICM_VERSION = $version
-    $iscc = Find-Compiler
-    $archiveName = "ICM-Portable-$version-x64.zip"
-    $setupName = "ICM-Setup-$version-x64.exe"
-    $products = @('ICM.exe', $setupName, $archiveName)
-    foreach ($name in ($products + 'SHA256SUMS.txt')) {
-        $path = Join-Path $dist $name
-        if (Test-Path -LiteralPath $path) {
-            $existing = Get-Item -LiteralPath $path -Force
-            if ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Refusing to overwrite a directory or reparse point: $path"
-            }
+    $oldPackages = @{}
+    Publish-ICMRelease -Directory $dist -Version $version -Prepare {
+        param($stage, $products, $created)
+        Assert-ICMReleaseLabel $stage
+        if (!$StageOnly) { Get-OldReleasePackages }
+        $iscc = Find-Compiler
+        Build-ICMReleaseProducts
+        $archiveName = "ICM-Portable-$version-x64.zip"
+        $package = New-ICMSetup $stage $version ''
+        $created[[IO.Path]::GetFileName($package)] = Get-ICMReleaseHash $package
+        Assert-ICMReleaseLabel $package
+        $portable = Join-Path $stage 'ICM.exe'
+        [IO.File]::Copy((Join-Path $root 'build\portable\ICM.exe'), $portable)
+        $created['ICM.exe'] = Get-ICMReleaseHash $portable
+        $archive = Join-Path $stage $archiveName
+        New-PortableArchive $archive $portable
+        $created[$archiveName] = Get-ICMReleaseHash $archive
+        $sums = foreach ($name in $products) {
+            '{0}  {1}' -f $created[$name].ToLowerInvariant(), $name
         }
-    }
-    Write-Host "Building ICM $version, using $iscc"
-    # Each suite is independent. Try all requested suites, then gate the
-    # entire release, including the standalone portable executable.
-    $failures = @()
-    if ($WizardTest) {
+        $manifest = Join-Path $stage 'SHA256SUMS.txt'
+        $stream = [IO.File]::Open($manifest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try {
-            Invoke-ICMBuild -Installed
-            & "$root\tests\wizard.ps1" -Compiler $iscc
-        } catch { $failures += "Wizard test failed: $_" }
-    }
-    if ($FileTest) {
-        try { Invoke-UpgradeTest -FilesOnly }
-        catch { $failures += "Filesystem test failed: $_" }
-    }
-    if ($Test) {
-        try { Invoke-UpgradeTest }
-        catch { $failures += "Installer test failed: $_" }
-    }
-    if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
-    Invoke-ICMBuild
-    Invoke-ICMBuild -Installed
-    if ($SignThumbprint) {
-        Set-ICMAppSignature (Join-Path $root 'build\portable\ICM.exe')
-        Set-ICMAppSignature (Join-Path $root 'build\installed\ICM.exe')
-    }
-    $stage = Join-Path $temp ([guid]::NewGuid().ToString('N'))
-    Assert-ReleaseDirectory $stage
-    $package = New-ICMSetup $stage $version ''
-    Assert-ICMReleaseLabel $package
-    [IO.File]::Copy((Join-Path $root 'build\portable\ICM.exe'), (Join-Path $dist 'ICM.exe'), $true)
-    $archive = Join-Path $stage $archiveName
-    New-PortableArchive $archive
-    [IO.File]::Copy($package, (Join-Path $dist $setupName), $true)
-    [IO.File]::Copy($archive, (Join-Path $dist $archiveName), $true)
-    $sums = foreach ($name in $products) {
-        $digest = (Get-FileHash -LiteralPath (Join-Path $dist $name) -Algorithm SHA256).Hash
-        '{0}  {1}' -f $digest.ToLowerInvariant(), $name
-    }
-    [IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), [string[]]$sums, [Text.Encoding]::ASCII)
-    & "$PSScriptRoot\verify.ps1" -Directory $dist -Version $version @signatureChecks
-    [IO.File]::Delete($archive)
-    [IO.File]::Delete($package)
-    if (!(Get-ChildItem -LiteralPath $stage -Force)) { [IO.Directory]::Delete($stage, $false) }
-    Remove-OldReleasePackages
+            $bytes = [Text.Encoding]::ASCII.GetBytes(($sums -join [Environment]::NewLine) + [Environment]::NewLine)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        $created['SHA256SUMS.txt'] = Get-ICMReleaseHash $manifest
+    } -Verify {
+        param($folder)
+        & "$PSScriptRoot\verify.ps1" -Directory $folder -Version $version @signatureChecks
+    } -AfterCommit { if (!$StageOnly) { Remove-OldReleasePackages } }
     Write-Host "Release ready in $dist"
 } finally {
+    if ($cacheLock) { $cacheLock.Dispose() }
+    if ($projectLock) { $projectLock.Dispose() }
     foreach ($entry in $previous.GetEnumerator()) {
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
     }

@@ -15,6 +15,7 @@ struct Simulated {
     bool explorer{}, registered{};
     Window* app{};
     wstring text;
+    bool reopen{}, inspect{}, cancel{};
 } sim;
 
 BOOL iconCall(DWORD op, NOTIFYICONDATAW* data) {
@@ -41,6 +42,12 @@ BOOL editText(HWND, LPCWSTR value) {
                         reinterpret_cast<LPARAM>(sim.app->edit));
     return TRUE;
 }
+void showDuringHide(int mode) {
+    if(mode!=SW_HIDE || !sim.reopen)return;
+    sim.reopen=false;
+    sim.app->show(sim.inspect?L"C:\\Other\\app.exe":L"");
+    if(sim.cancel)sim.app->hide();
+}
 }
 
 #define SetTimer testTimer
@@ -54,7 +61,8 @@ BOOL editText(HWND, LPCWSTR value) {
 #define GetWindowTextLengthW(h) int(sim.text.size())
 #define GetWindowTextW(h,buf,n) int(sim.text.copy(buf,n))
 #define FindWindowW(cls,title) static_cast<HWND>(nullptr)
-#define ShowWindow(how,mode) ((void)0)
+#define ShowWindow(how,mode) showDuringHide(mode)
+#define DestroyWindow(h) ((void)0)
 #define SetForegroundWindow(h) ((void)0)
 #define SetFocus(h) ((void)0)
 #define GetDpiForWindow(h) sim.dpi
@@ -75,6 +83,7 @@ BOOL editText(HWND, LPCWSTR value) {
 #undef SetFocus
 #undef SetForegroundWindow
 #undef ShowWindow
+#undef DestroyWindow
 #undef FindWindowW
 #undef GetWindowTextW
 #undef GetWindowTextLengthW
@@ -92,6 +101,7 @@ std::vector<Connection> scanForDisplay(wstring& error) {
     return {a,b};
 }
 void releaseDisplayCache() { ++sim.releases; }
+ULONGLONG readPauseDeadline(const Job&) { std::abort(); }
 std::vector<Rule> listRules(wstring&) { std::abort(); }
 wstring launchAction(HWND, Op, const Connection&, const wstring&, Job&) { std::abort(); }
 wstring openRuleViewer(HWND, HANDLE&) { std::abort(); }
@@ -122,6 +132,57 @@ static void checkSmallWorkAreas() {
         }
     }
     std::puts("PASS: 28 work area and DPI combinations, including negative monitor origins");
+}
+static void checkReactivation() {
+    for(bool job:{false,true})for(bool frozen:{false,true})
+    for(bool inspect:{false,true})for(bool cancel:{false,true})for(bool detail:{false,true}){
+        Window app;
+        sim.app=&app;
+        app.edit=reinterpret_cast<HWND>(&app);
+        app.go(Connections);
+        assert(app.count()==2);
+        if(detail)app.choose(Row);
+        assert(app.detail==detail);
+        app.frozen=frozen;
+        if(job){
+            app.pending=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            assert(app.pending);
+        }
+        sim.reopen=true;
+        sim.inspect=inspect;
+        sim.cancel=cancel;
+        app.hide();
+        assert(!sim.reopen && !app.hiding && !app.reopen && app.reopenPath.empty());
+        assert(app.hidden==cancel && app.closing==(cancel&&!job));
+        assert(!app.detail && app.selectedTask<0);
+        if(cancel)continue;
+        assert(app.source.size()==2 && app.count()==(inspect?1:2) && app.frozen==frozen);
+        if(inspect)assert(app.source.at(app.view.rows.front()).pid==200);
+    }
+    std::puts("PASS: tray activation and cancellation during hide, pending job and frozen view");
+}
+static void checkInspectionAlias() {
+    wchar_t full[32768]{},alias[32768]{},image[32768]{};
+    DWORD size=32768;
+    assert(GetModuleFileNameW(nullptr,full,32768));
+    assert(QueryFullProcessImageNameW(GetCurrentProcess(),0,image,&size));
+    if(!GetShortPathNameW(full,alias,32768) || !_wcsicmp(full,alias)){
+        std::puts("SKIP: this volume did not supply a distinct short name");
+        return;
+    }
+    assert(validInspectPath(alias));
+    std::vector<Connection> rows(1);
+    rows[0].pid=100;
+    rows[0].image={L"activation.exe",image};
+    for(auto name:{full,alias}){
+        Window app;
+        sim.app=&app;
+        app.edit=reinterpret_cast<HWND>(&app);
+        app.show(name);
+        assert(app.inspectPath==sim.text && app.query==app.inspectPath);
+        assert(app.makeView(rows).rows.size()==1);
+    }
+    std::puts("PASS: long and short executable aliases match the same exact process path");
 }
 int main() {
     using namespace icm;
@@ -169,4 +230,6 @@ int main() {
         assert(app.query.empty() && sim.scans==scans+(frozen?2:3));
     }
     std::puts("PASS: bounded tray recovery, hidden controller cleanup and single-scan exact activation");
+    checkReactivation();
+    checkInspectionAlias();
 }

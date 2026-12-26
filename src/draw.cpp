@@ -43,11 +43,14 @@ bool Canvas::attach(HWND win,float dpi){
 }
 void Canvas::release(){
     retained=formatFailed=false;
+    nextIconRetry=0;
     icons.clear(); ink.Reset(); target.Reset(); windowTarget.Reset();
 }
 bool Canvas::begin(Color bg){
     if(!beginUpdate()) return false;
     ++fullFrame;
+    frameTime=iconClock();
+    nextIconRetry=0;
     target->Clear(ColorF(bg));
     return true;
 }
@@ -121,6 +124,15 @@ void Canvas::type(std::wstring_view s,Box r,int size,Color c,Align a,bool bold,b
     target->DrawTextW(s.data(),static_cast<UINT32>(s.size()),f.Get(),r,brush(c),D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+ULONGLONG Canvas::iconClock() const {
+#ifdef ICM_PREVIEW
+    if(iconTestTime)return iconTestTime;
+#endif
+    return GetTickCount64();
+}
+void Canvas::scheduleIconRetry(ULONGLONG when){
+    if(!nextIconRetry || when<nextIconRetry)nextIconRetry=when;
+}
 bool Canvas::appIcon(const std::wstring& path,Box r){
     if(!wic || path.size()<4 || path[1]!=L':' || path[2]!=L'\\') return false;
     // Keep other on-screen icons when a new application enters a full cache.
@@ -136,13 +148,27 @@ bool Canvas::appIcon(const std::wstring& path,Box r){
     if(!bmp){
         // Retry a transient failure once, after a full redraw has started.
         // Rows in the current frame and its patches keep the same fallback.
-        auto& failed=it->second.failedFrame;
-        if(!inserted && (!failed || failed==fullFrame)) return false;
+        auto& cached=it->second;
+        auto& failed=cached.failedFrame;
+        // A file lock and an EXE without icons can look identical. Try again
+        // only on a later full frame, with two bounded, spaced attempts.
+        if(cached.nextExtract){
+            if(frameTime<cached.nextExtract){
+                scheduleIconRetry(cached.nextExtract);
+                return false;
+            }
+            cached.nextExtract=0;
+        }else if(!inserted && (!failed || failed==fullFrame)) return false;
         failed=0;
         wchar_t drive[]={path[0],L':',L'\\',0};
         if(GetDriveTypeW(drive)!=DRIVE_FIXED) return false;
         HICON h{};
-        if(ExtractIconExW(path.c_str(),0,&h,nullptr,1)==1 && h){
+        const auto extracted=
+#ifdef ICM_PREVIEW
+            (++extractions,failExtraction)?0u:
+#endif
+            ExtractIconExW(path.c_str(),0,&h,nullptr,1);
+        if(extracted==1 && h){
             ComPtr<IWICBitmap> image;
             ComPtr<IWICBitmapSource> converted;
             auto status=wic->CreateBitmapFromHICON(h,&image);
@@ -157,6 +183,9 @@ bool Canvas::appIcon(const std::wstring& path,Box r){
             DestroyIcon(h);
             if(inserted && (status==E_OUTOFMEMORY || status==D2DERR_RECREATE_TARGET))
                 failed=fullFrame;
+        }else if(++cached.extractFailures<=2){
+            cached.nextExtract=iconClock()+(cached.extractFailures==1?1000:5000);
+            scheduleIconRetry(cached.nextExtract);
         }
         if(!bmp) return false;
     }

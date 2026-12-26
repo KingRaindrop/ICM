@@ -12,12 +12,13 @@
 #include <cstdlib>
 #include <new>
 
-// Reject only the deliberately huge scratch requests in this isolated test.
+// Reject only the deliberately large requests in this isolated test.
 // A regression in DWORD handling must never try to allocate several GiB.
 constexpr DWORD largeRequest = 1024 * 1024;
-static unsigned blocked{};
+static unsigned blocked{}, largeAllocations{};
 static bool limitScratch{};
 void* operator new(size_t n) {
+    if (n >= largeRequest) ++largeAllocations;
     if (limitScratch && n >= largeRequest) {
         ++blocked;
         throw std::bad_alloc{};
@@ -32,16 +33,17 @@ namespace fake {
 struct Instance { DWORD birth; const wchar_t* name; };
 constexpr Instance a{40, L"A.exe"}, b{50, L"B.exe"};
 std::array<Instance, 4> tables{};
-unsigned current{}, opened{}, closed{}, paths{};
+unsigned current{}, opened{}, closed{}, paths{}, rowsPerTable{};
 enum class Reply { Normal, Retry, Exhausted, NoMemory, Overflow, ShortHeader, Truncated, BadCount, BadSize };
 Reply reply{};
 unsigned target{}, attempts{};
-unsigned addressIndex{}, failedAddresses{};
-bool connectedFirst{}, denyProcess{};
+unsigned addressIndex{}, failedAddresses{}, conversions{};
+bool connectedFirst{}, denyProcess{}, sharedLocals{};
 ULONGLONG now{};
 ULONGLONG ticks() { return now; }
 PCWSTR WSAAPI ntop(INT family, const void* bytes, PWSTR text, size_t capacity) {
-    if (current == target && (failedAddresses & (1u << addressIndex++))) {
+    ++conversions;
+    if (current == target && addressIndex < 32 && (failedAddresses & (1u << addressIndex++))) {
         SetLastError(WSAEFAULT);
         return nullptr;
     }
@@ -64,6 +66,22 @@ DWORD read(void* buffer, DWORD* bytes, unsigned table) {
         }
     }
     auto* data = static_cast<Table*>(buffer);
+    if (rowsPerTable) {
+        const auto needed = static_cast<DWORD>(offsetof(Table, table) + rowsPerTable * sizeof(data->table[0]));
+        if (*bytes < needed) {
+            *bytes = needed;
+            return ERROR_INSUFFICIENT_BUFFER;
+        }
+        data->dwNumEntries = rowsPerTable;
+        for (unsigned i = 0; i < rowsPerTable; ++i) {
+            auto& row = data->table[i];
+            row = {};
+            row.dwOwningPid = 100;
+            row.dwLocalPort = htons(static_cast<u_short>(6000 + i));
+            if constexpr (requires { row.dwState; }) row.dwState = MIB_TCP_STATE_LISTEN;
+        }
+        return NO_ERROR;
+    }
     assert(*bytes >= sizeof(Table) + 5 * sizeof(data->table[0]));
     data->dwNumEntries = 0;
     for (DWORD pid : {100u, 100u, 200u, 300u, 0u, 4u}) {
@@ -71,9 +89,21 @@ DWORD read(void* buffer, DWORD* bytes, unsigned table) {
         row = {};
         row.dwOwningPid = pid;
         row.dwLocalPort = htons(static_cast<u_short>(8000 + table * 10 + data->dwNumEntries));
+        // Keep separate inputs for per-call conversion faults. For the reuse
+        // case, vary only scope between the first two pairs of IPv6 rows.
+        const auto i = data->dwNumEntries - 1;
+        const auto id = sharedLocals ? (i < 4 ? 1u : 2u) : i + 1;
+        if constexpr (requires { row.dwLocalAddr; }) {
+            row.dwLocalAddr = htonl(0xc0000200u + id);
+        } else {
+            row.ucLocalAddr[0] = 0xfe;
+            row.ucLocalAddr[1] = 0x80;
+            row.ucLocalAddr[15] = static_cast<UCHAR>(id);
+            if (sharedLocals) row.dwLocalScopeId = htonl(i < 2 ? 3u : i < 4 ? MAXDWORD : 0u);
+        }
         if constexpr (requires { row.dwState; }) {
             row.dwState = MIB_TCP_STATE_LISTEN;
-            if (connectedFirst && data->dwNumEntries == 1) {
+            if (sharedLocals || (connectedFirst && data->dwNumEntries == 1)) {
                 row.dwState = MIB_TCP_STATE_ESTAB;
                 row.dwRemotePort = htons(443);
             }
@@ -175,6 +205,98 @@ void checkAddressFailures() {
     }
     fake::connectedFirst = false;
     assert(fake::opened == fake::closed);
+}
+
+void checkAddressReuse() {
+    using namespace icm;
+    fake::tables.fill(fake::a);
+    fake::sharedLocals = true;
+    for (auto read : {scan, scanForDisplay}) {
+        std::wstring error;
+        fake::conversions = 0;
+        const auto saved = read(error);
+        assert(error.empty() && saved.size() == 24);
+        // Two local v4 and three local v6 runs per protocol. Every TCP
+        // remote address must still be converted, even if all are equal.
+        assert(fake::conversions == 2 * (2 + 3) + 12);
+        for (unsigned i = 0; i < saved.size(); ++i) {
+            const auto& row = saved[i];
+            const auto pos = i % 6;
+            assert(row.localPort == 8001 + i / 6 * 10 + pos);
+            if (row.v6)
+                assert(row.local == (pos < 2 ? L"fe80::1%3" : pos < 4 ? L"fe80::1%4294967295" : L"fe80::2"));
+            else
+                assert(row.local == (pos < 4 ? L"192.0.2.1" : L"192.0.2.2"));
+            if (row.tcp) assert(row.remote == (row.v6 ? L"::" : L"0.0.0.0"));
+        }
+        for (unsigned table = 0; table < 4; ++table) {
+            fake::target = table;
+            fake::failedAddresses = 1;
+            auto expected = saved;
+            expected.erase(expected.begin() + 6 * table);
+            // Only the first row is lost. The identical second address
+            // must be retried even after a previous successful snapshot.
+            assert(read(error) == expected && !error.empty());
+            fake::failedAddresses = 0;
+            assert(read(error) == saved && error.empty());
+        }
+        releaseDisplayCache();
+    }
+    fake::sharedLocals = false;
+    assert(fake::opened == fake::closed);
+    puts("PASS: per-table local address reuse, IPv6 scope changes, remote conversions and failed retries");
+}
+
+void checkRowReservation() {
+    using namespace icm;
+    releaseDisplayCache();
+    fake::tables.fill(fake::a);
+    std::wstring error;
+    const auto small = scanForDisplay(error);
+    assert(small.size() == 24 && error.empty());
+    fake::rowsPerTable = 2500;
+    assert(scanForDisplay(error).size() == 10000 && error.empty());
+    // The previous estimate is now over 1 MiB. Only that estimate is
+    // refused, and the next 24 rows must fit without a second large request.
+    fake::rowsPerTable = 0;
+    blocked = 0;
+    limitScratch = true;
+    for (int i = 0; i < 3; ++i) assert(scanForDisplay(error) == small && error.empty());
+    assert(blocked == 1);
+
+    // A genuine failure while appending rows must not return an incomplete
+    // snapshot. The UI handles the exception and the next read starts clean.
+    fake::rowsPerTable = 2500;
+    try {
+        (void)scanForDisplay(error);
+        assert(false);
+    } catch (const std::bad_alloc&) {
+        assert(blocked == 2 && !displayCache());
+    }
+    fake::rowsPerTable = 0;
+    assert(scanForDisplay(error) == small && error.empty());
+    limitScratch = false;
+
+    for (unsigned n : {40000u, 100000u}) {
+        fake::rowsPerTable = n / 4;
+        const auto first = scanForDisplay(error);
+        assert(first.size() == n && error.empty());
+        assert(displayCache()->reserveRows <= 16384);
+        assert(scanForDisplay(error) == first && error.empty());
+        largeAllocations = 0;
+        const auto steady = scanForDisplay(error);
+        assert(steady == first && error.empty() && largeAllocations == 1);
+        fake::rowsPerTable = 0;
+        assert(scanForDisplay(error) == small && error.empty());
+        assert(!displayCache() || displayCache()->reserveRows <= 256);
+    }
+    ScanBuffers estimate;
+    estimate.recordSize(500000);
+    estimate.recordSize(500000);
+    assert(estimate.reserveRows * sizeof(Connection) <= 16 * 1024 * 1024);
+    assert(fake::opened == fake::closed);
+    releaseDisplayCache();
+    puts("PASS: refused row reservation, real allocation failure, sustained large snapshots and shrink");
 }
 
 void checkCacheRecovery() {
@@ -312,6 +434,9 @@ int main() {
     releaseDisplayCache();
     puts("PASS: bounded table retries, allocation failure, malformed replies and recovery");
     checkAddressFailures();
+    checkAddressReuse();
     checkCacheRecovery();
+    checkRowReservation();
     puts("PASS: address conversion failures, PID reuse, cache expiration and access recovery");
+    return 0;
 }

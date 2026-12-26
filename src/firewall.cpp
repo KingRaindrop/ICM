@@ -7,8 +7,10 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 namespace icm {
 namespace {
@@ -16,9 +18,13 @@ using Microsoft::WRL::ComPtr;
 using std::wstring;
 using std::wstring_view;
 
-constexpr wchar_t prefix[] = L"ICM Block ";
 constexpr wchar_t group[] = L"ICM";
 constexpr wchar_t marker[] = L"ICM outbound block v1 ";
+constexpr size_t idLength = 38;
+
+int compareName(const wstring& left, const wstring& right) {
+    return _wcsicmp(left.c_str(), right.c_str());
+}
 
 void check(HRESULT hr) {
     if (FAILED(hr)) throw hr;
@@ -70,7 +76,7 @@ struct Firewall {
 bool validId(const wstring& id) {
     GUID guid{};
     wchar_t canonical[39]{};
-    return id.size() == 38 && id.front() == L'{' && id.back() == L'}' &&
+    return id.size() == idLength && id.front() == L'{' && id.back() == L'}' &&
            SUCCEEDED(CLSIDFromString(id.c_str(), &guid)) &&
            StringFromGUID2(guid, canonical, 39) == 39 && id == canonical;
 }
@@ -168,7 +174,7 @@ ComPtr<INetFwRule> draftRule(const Rule& r) {
     ComPtr<INetFwRule> rule;
     check(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rule)));
     if (!rule) throw E_UNEXPECTED;
-    check(rule->put_Name(Text((prefix + id).c_str()).value));
+    check(rule->put_Name(Text((ruleNamePrefix + id).c_str()).value));
     check(rule->put_Grouping(Text(group).value));
     check(rule->put_Description(Text((marker + id).c_str()).value));
     check(rule->put_Direction(NET_FW_RULE_DIR_OUT));
@@ -224,9 +230,9 @@ bool customScope(INetFwRule* rule, long protocol) {
 }
 
 std::optional<Rule> parseRule(INetFwRule* rule, const wstring& name) {
-    if (!name.starts_with(prefix)) return {};
+    if (!name.starts_with(ruleNamePrefix)) return {};
     Rule r;
-    r.id = name.substr(std::size(prefix) - 1);
+    r.id = name.substr(std::size(ruleNamePrefix) - 1);
     if (!isOurs(rule, r.id)) return {};
     Text app, remote;
     long protocol{};
@@ -238,35 +244,47 @@ std::optional<Rule> parseRule(INetFwRule* rule, const wstring& name) {
     r.path = app.str();
     r.enabled = enabled != VARIANT_FALSE;
     r.address = remote.str();
+    // The ownership, direction and block action are known. Keep these rules
+    // visible even when Windows has been used to change their target. Never
+    // expose a partially parsed target as a single peer or a wildcard.
+    const auto unsupported = [&]() -> Rule {
+        if (!validPath(r.path)) r.path.clear();
+        r.address.clear();
+        r.port = r.protocol = 0;
+        r.customScope = r.unsupportedScope = true;
+        return std::move(r);
+    };
+    if (r.address.starts_with(L'/') || r.address.find(L'\0') != r.address.npos ||
+        r.path.find(L'\0') != r.path.npos) return {};
+    if (r.address.empty()) return unsupported();
     // The firewall may return a single address with a host mask.
     if (r.address == L"*") r.address.clear();
     // In particular, FirewallAPI serializes one IPv6 address as "ip-ip".
     if (auto dash = r.address.find(L'-'); dash != r.address.npos) {
         const auto first = peer(r.address.substr(0, dash));
-        if (first.empty() || first != peer(r.address.substr(dash + 1))) return {};
+        if (first.empty() || first != peer(r.address.substr(dash + 1))) return unsupported();
         r.address = first;
     }
     for (wstring_view mask : {L"/255.255.255.255", L"/32", L"/128"}) {
         if (r.address.ends_with(mask)) {
-            if (r.address.size() == mask.size() ||
-                (r.address.find(L':') != r.address.npos) != (mask == L"/128")) return {};
+            if ((r.address.find(L':') != r.address.npos) != (mask == L"/128")) return unsupported();
             r.address.resize(r.address.size() - mask.size());
             break;
         }
     }
     if (protocol != NET_FW_IP_PROTOCOL_ANY) {
-        // Other protocols have no TCP/UDP port property. Ignore the changed
-        // rule without risking a failed read of the remaining collection.
-        if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP) return {};
+        // Do not query TCP/UDP port properties for other protocols.
+        if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP) return unsupported();
         Text ports;
         check(rule->get_RemotePorts(&ports.value));
         const auto port = ports.str();
+        if (port.find(L'\0') != port.npos) return {};
         if (port.empty() || port.size() > 5 || port.find_first_not_of(L"0123456789") != port.npos)
-            return {};
+            return unsupported();
         r.port = wcstoul(port.c_str(), nullptr, 10);
         r.protocol = static_cast<unsigned>(protocol);
     }
-    if (!validateRule(r).empty()) return {};
+    if (!validateRule(r).empty()) return unsupported();
     r.customScope = customScope(rule, protocol);
     return r;
 }
@@ -274,21 +292,34 @@ std::optional<Rule> parseRule(INetFwRule* rule, const wstring& name) {
 bool matchesBlock(const Rule& existing, const Rule& requested) {
     // Match the process view's Windows ordinal comparison, including paths
     // whose case differs outside the C runtime's default ASCII character set.
-    return existing.enabled && !existing.customScope && existing.port == requested.port &&
+    // A name collision prevents removal but does not weaken an existing block.
+    return existing.enabled && !existing.customScope && !existing.unsupportedScope &&
+           !requested.readOnly() && existing.port == requested.port &&
            existing.protocol == requested.protocol && peer(existing.address) == peer(requested.address) &&
            CompareStringOrdinal(existing.path.c_str(), -1, requested.path.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 std::vector<Rule> readRules(INetFwRules* rules) {
     std::vector<Rule> result;
+    const auto less = [](const wstring& a, const wstring& b) { return compareName(a, b) < 0; };
+    std::map<wstring, size_t, decltype(less)> counts;
     forEachRule(rules, [&](INetFwRule* rule, const wstring& name) {
+        // Remove takes a name, including rules filtered out below. Count the
+        // same case-insensitive, NUL-terminated names in this one enumeration.
+        // Ignore unrelated names without storing the entire firewall table.
+        constexpr size_t prefix = std::size(ruleNamePrefix) - 1;
+        constexpr size_t length = prefix + idLength;
+        if (name.size() >= length && !name[length] && !_wcsnicmp(name.c_str(), ruleNamePrefix, prefix))
+            ++counts[name.c_str() + prefix];
         if (auto item = detail::parseRule(rule, name))
             result.push_back(std::move(*item));
     });
+    for (auto& item : result) item.duplicateId = counts.at(item.id) > 1;
     return result;
 }
 } // namespace detail
 
 std::wstring validateRule(const Rule& r) {
+    if (r.unsupportedScope) return L"请在 Windows 防火墙中查看和管理此规则的范围。";
     if (!r.path.empty() && !validPath(r.path))
         return L"需要程序的完整本地路径，不能使用通配符或环境变量。";
     if (!r.address.empty() && peer(r.address).empty())
@@ -321,7 +352,7 @@ std::wstring addRule(const Rule& r) {
 
 std::wstring addRule(const Rule& r, std::wstring* createdId) {
     if (!r.id.empty()) return L"新增规则不能指定已有的编号。";
-    if (r.customScope) return L"无法使用自定义范围创建规则。";
+    if (r.readOnly()) return L"无法使用自定义范围创建规则。";
     if (auto error = validateRule(r); !error.empty()) return error;
     try {
         Firewall fw;
@@ -338,8 +369,8 @@ std::wstring addRule(const Rule& r, std::wstring* createdId) {
             Text name;
             check(rule->get_Name(&name.value));
             const auto text = name.str();
-            if (!text.starts_with(prefix)) throw E_UNEXPECTED;
-            id = text.substr(std::size(prefix) - 1);
+            if (!text.starts_with(ruleNamePrefix)) throw E_UNEXPECTED;
+            id = text.substr(std::size(ruleNamePrefix) - 1);
             if (!validId(id)) throw E_UNEXPECTED;
         }
         check(rules->Add(rule.Get()));
@@ -355,15 +386,15 @@ std::wstring removeRule(const std::wstring& id, const Rule* confirmed) {
     try {
         Firewall fw;
         auto& rules = fw.rules;
-        const auto target = prefix + id;
+        const auto target = ruleNamePrefix + id;
         // Remove() takes a display name. Do not proceed if the name is ambiguous.
         unsigned matches = 0;
         bool owned = false;
         forEachRule(rules.Get(), [&](INetFwRule* rule, const wstring& name) {
-            if (_wcsicmp(target.c_str(), name.c_str()) != 0) return;
+            if (compareName(target, name) != 0) return;
             ++matches;
             const auto current = detail::parseRule(rule, name);
-            owned = name == target && current && !current->customScope &&
+            owned = name == target && current && !current->readOnly() &&
                     (!confirmed || *current == *confirmed);
         });
         if (matches != 1 || !owned) return L"未找到唯一匹配的 ICM 拦截规则，请刷新后重试。";

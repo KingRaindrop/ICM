@@ -4,12 +4,25 @@
 #include <dwmapi.h>
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace icm {
 namespace {
-constexpr UINT_PTR tick=1,clockTick=3,retryPaint=4;
+constexpr UINT_PTR tick=1,retryPaint=4;
 constexpr auto timerFailure=L"无法启动自动刷新，已暂停。点击继续刷新可重试。";
 constexpr auto resumeFailure=L"未能发送恢复请求，请重试。";
+// The validated launcher input can be an 8.3 alias. Expand it only for
+// viewing, after IPC acknowledgement. Never change a management target.
+wstring inspectionFilter(wstring path){
+    if(path.empty())return path;
+    const DWORD size=GetLongPathNameW(path.c_str(),nullptr,0);
+    if(!size || size>30001)return path;
+    wstring expanded(size,L'\0');
+    const DWORD length=GetLongPathNameW(path.c_str(),expanded.data(),size);
+    if(!length || length>=size)return path;
+    expanded.resize(length);
+    return expanded;
+}
 // A display's usable space can be smaller than the normal minimum window
 // at the requested DPI. Until there is room again, fit the entire layout,
 // edit control and pointer coordinates using the same effective scale.
@@ -96,7 +109,7 @@ void Window::theme(){
 void Window::invalidate(){
     if(win && !hidden)InvalidateRect(win,nullptr,FALSE);
 }
-void Window::notice(wstring text){
+void Window::notice(std::wstring_view text,bool important){
     if(hidden)return;
     // Replacing a timer cannot recall a WM_TIMER already in the queue.
     // A held click or keyboard focus also belongs to the old notice.
@@ -106,7 +119,9 @@ void Window::notice(wstring text){
     if(focus==CloseToast)focus=Nil;
     // Keep the old overlay blocking the controls underneath until repaint.
     if(!hits.empty() && hits.back().id==CloseToast)hits.back().id=Nil;
-    toast=std::move(text);
+    importantJobNotice=important;
+    try{toast.assign(text);}
+    catch(const std::bad_alloc&){toast=L"内存不足";}
     constexpr UINT duration=3800;
     noticeDeadline=SetTimer(win,noticeTimer,duration,nullptr) ? 0 : GetTickCount64()+duration;
     invalidate();
@@ -119,6 +134,23 @@ DWORD Window::noticeWait(ULONGLONG now){
     if(now<noticeDeadline)return static_cast<DWORD>(noticeDeadline-now);
     noticeDeadline=0;
     toast.clear();
+    invalidate();
+    return INFINITE;
+}
+// Only a visible countdown schedules a wakeup. Use the message wait so a
+// failed Windows timer allocation cannot leave a stale seconds badge.
+DWORD Window::countdownWait(ULONGLONG now){
+    if(!nextCountdown || hidden || detail || page!=Rules)return INFINITE;
+    if(now && now<nextCountdown)return static_cast<DWORD>(nextCountdown-now);
+    nextCountdown=0;
+    invalidate();
+    return INFINITE;
+}
+DWORD Window::paintWait(ULONGLONG now){
+    if(hidden)paintDeadline=0;
+    if(!paintDeadline)return INFINITE;
+    if(now<paintDeadline)return static_cast<DWORD>(paintDeadline-now);
+    paintDeadline=0;
     invalidate();
     return INFINITE;
 }
@@ -154,19 +186,23 @@ void Window::resize(){
     RECT r{}; GetClientRect(win,&r);
     scale=contentScale(GetDpiForWindow(win),r);
     w=r.right/scale; h=r.bottom/scale;
-    if(edit){
-        auto fresh=CreateFontW(-int(std::round(15*scale)),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
+    const int pixels=std::max(1,int(std::round(15*scale)));
+    if(edit && (!font || fontHeight!=pixels)){
+        auto fresh=CreateFontW(-pixels,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
             DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
             DEFAULT_PITCH,L"Microsoft YaHei UI");
-        SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(fresh),FALSE);
-        if(font)DeleteObject(font);
-        font=fresh;
+        if(fresh){
+            SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(fresh),FALSE);
+            if(font)DeleteObject(font);
+            font=fresh;
+            fontHeight=pixels;
+        }
     }
     invalidate();
 }
 void Window::syncEdit(){
     if(!edit)return;
-    bool visible=(page==Connections||page==Processes) && !detail && !hidden && (editing||!query.empty());
+    bool visible=(page==Connections||page==Processes) && !detail && !hidden && (editing||!query.empty()||pendingEdit);
     if(!visible){
         if(IsWindowVisible(edit)) ShowWindow(edit,SW_HIDE);
         return;
@@ -174,6 +210,30 @@ void Window::syncEdit(){
     auto px=[&](float f){return int(std::round(f*scale));};
     SetWindowPos(edit,nullptr,px(editBox.left),px(editBox.top+2),px(width(editBox)),px(22),
                  SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+}
+// EN_CHANGE runs after the native field changed. Do not show results from
+// an older query until we can read this text, including on a timer refresh.
+bool Window::readEdit(){
+    try{
+        const int length=GetWindowTextLengthW(edit);
+        wstring value(size_t(length)+1,L'\0');
+        const int n=GetWindowTextW(edit,value.data(),static_cast<int>(value.size()));
+        if(n==length){
+            value.resize(n);
+            if(value==query && !pendingEdit)return false;
+            if(value!=inspectPath)inspectPath.clear();
+            query=std::move(value);
+            pendingEdit=false;
+            offset=0;
+            return true;
+        }
+    }catch(const std::bad_alloc&){
+        // Treat a short read and a failed allocation alike.
+    }
+    pendingEdit=projectionFailed=true;
+    view={};offset=wheel=0;
+    resetInput();invalidate();
+    return false;
 }
 void Window::find(){
     if(detail || (page!=Connections && page!=Processes))return;
@@ -184,15 +244,13 @@ void Window::find(){
 }
 void Window::setPeriod(){
     KillTimer(win,tick);
-    KillTimer(win,clockTick);
     if(hidden || detail)return;
     if(!frozen && (page==Connections || page==Processes)){
         if(!SetTimer(win,tick,periods[period]*1000,nullptr)){
             frozen=true;
-            notice(timerFailure);
+            if(toast.empty() || !importantJobNotice)notice(timerFailure);
         }else if(toast==timerFailure)toast.clear();
     }
-    if(page==Rules && !tasks.empty()) SetTimer(win,clockTick,1000,nullptr);
 }
 View Window::makeView(const std::vector<Connection>& data) const {
     auto result=project(data,query,filter,sort,descending,processFilter.pid,inspectPath,
@@ -230,9 +288,19 @@ void Window::fitPage(){
     offset=first;
 }
 void Window::rebuild(){
+    if(pendingEdit && !readEdit())return;
     resetInput();
     wheel=0; // A partial high-resolution scroll belongs to the previous view.
-    view=makeView(source);
+    try{
+        view=makeView(source);
+        projectionFailed=false;
+    }catch(const std::bad_alloc&){
+        // Never present indices for the previous page or filter. Keep the
+        // snapshot available for a smaller projection or a manual retry.
+        view={};offset=0;
+        projectionFailed=true;
+        ++scanFailures;
+    }
     if(offset>=count())fitPage();
     invalidate();
 }
@@ -240,7 +308,7 @@ bool Window::canPatch(bool periodic) const {
     // Timed updates restore the focused row inside the clipped band. Keep
     // the full redraw for mouse transitions involving keyboard focus.
     return (page==Connections || page==Processes) && !hidden && !detail && !pressed && !hits.empty() &&
-           (!focus || periodic) && toast.empty() && error.empty() && g.canPatch() &&
+           (!focus || periodic) && toast.empty() && error.empty() && !projectionFailed && g.canPatch() &&
            (!win || !GetUpdateRect(win,nullptr,FALSE));
 }
 
@@ -250,16 +318,19 @@ void Window::setHover(int id){
     hover=id;
     if((id==Nil || id>=Row) && (before==Nil || before>=Row) && canPatch()){
         const int n=std::min(capacity,count()-offset);
-        std::vector<int> changed;
-        for(int row:{before-Row,id-Row}) if(row>=0 && row<n)changed.push_back(row);
-        if(!changed.empty())patchTable(changed,false,false);
+        int changed[2],used=0;
+        for(int row:{before-Row,id-Row}) if(row>=0 && row<n)changed[used++]=row;
+        if(used)patchTable(std::span(changed,used),false,false);
     }else invalidate();
 }
 
 void Window::updateSnapshot(std::vector<Connection> next,bool periodic){
     // A navigation/search/manual refresh always projects the current page.
     // Only a timer tick can reuse the existing view and existing hit regions.
-    if(periodic && next==source){
+    if(periodic && !projectionFailed && next==source){
+        // The view stores indices. Take the scanner's smaller buffer after
+        // a large peak without disturbing focus or reallocating on each tick.
+        if(source.capacity()>next.capacity()*2)source=std::move(next);
         if(!canPatch(true))invalidate();
         // A PID chip replaces the timestamp, so even the footer is unchanged.
         else if(page!=Connections || !processFilter.pid)patchTable({},false,true);
@@ -300,6 +371,7 @@ void Window::updateSnapshot(std::vector<Connection> next,bool periodic){
     // Keep invisible rows and action identities current, even on a cache hit.
     source=std::move(next);
     view=std::move(fresh);
+    projectionFailed=false;
     if(structureChanged){
         // Cancel held clicks and stale hit areas, retaining a verified focus.
         const int keep=focus;
@@ -336,13 +408,17 @@ void Window::refresh(bool periodic){
     if(activate && !hidden)show();
 }
 void Window::refreshView(bool periodic){
+    if(pendingEdit && !readEdit())return;
     bool normal=error.empty();
+    const bool sameView=page!=Rules && !lastUpdate.empty();
     std::vector<Connection> next;
     if(page==Rules){
         resetInput();
         const int previous=count();
         wstring readError;
-        auto nextRules=listRules(readError);
+        std::vector<Rule> nextRules;
+        try{nextRules=listRules(readError);}
+        catch(const std::bad_alloc&){readError=L"内存不足";}
         if(hidden || !deferredInspect.empty())return;
         // Enumeration can pump navigation messages. Keep a frozen snapshot,
         // including a valid empty one. A restored controller may have none.
@@ -359,20 +435,51 @@ void Window::refreshView(bool periodic){
                 savedRuleOffset=0;
             }else if(count()<previous)fitPage();
             rulesDirty=false;
+            // A nested paint and click may have opened a detail from the old
+            // list. Retain it only for an unchanged, unambiguous rule.
+            if(detail && selectedTask<0){
+                const auto sameId=[&](const Rule& r){return r.id==selected.id;};
+                if(!error.empty() || std::count_if(rules.begin(),rules.end(),sameId)!=1 ||
+                   std::find(rules.begin(),rules.end(),selected)==rules.end()){
+                    closeDialog();
+                    if(error.empty())notice(L"规则已变化或无法核实，请重新选择");
+                }
+            }
         }else if(page==Settings || (!refreshFrozen && (detail || (frozen && !lastUpdate.empty()))))return;
     }
-    if(page!=Rules)next=scanForDisplay(error);
-    if(hidden || !deferredInspect.empty())return;
-    if(!error.empty())++scanFailures;
-    SYSTEMTIME now{};GetLocalTime(&now);
-    wchar_t buffer[32]{};
-    swprintf_s(buffer,L"%02u:%02u:%02u",now.wHour,now.wMinute,now.wSecond);
-    lastUpdate=buffer;
-    if(page==Rules)invalidate();
-    else updateSnapshot(std::move(next),periodic && normal && error.empty());
+    wstring previousUpdate;
+    bool stamped=false;
+    try{
+        if(page!=Rules)next=scanForDisplay(error);
+        if(hidden || !deferredInspect.empty())return;
+        SYSTEMTIME now{};GetLocalTime(&now);
+        wchar_t buffer[32]{};
+        swprintf_s(buffer,L"%02u:%02u:%02u",now.wHour,now.wMinute,now.wSecond);
+        previousUpdate=buffer;
+        lastUpdate.swap(previousUpdate);
+        stamped=true;
+        if(page==Rules)invalidate();
+        else updateSnapshot(std::move(next),periodic && normal && error.empty());
+        if(!error.empty())++scanFailures;
+    }catch(const std::bad_alloc&){
+        if(stamped)lastUpdate.swap(previousUpdate);
+        error=L"内存不足未更新";
+        ++scanFailures;
+        // Navigation may already have changed page, PID or exact path.
+        // Keep the existing indices if we were refreshing that same list.
+        if(!sameView && page!=Rules)rebuild();
+        else invalidate();
+    }
 }
 void Window::show(wstring path){
     if(closing)return;
+    if(hiding){
+        // SW_HIDE can synchronously dispatch a tray activation. Finish the
+        // hide first so it cannot release or destroy a newly restored view.
+        reopen=true;
+        reopenPath=std::move(path);
+        return;
+    }
     if(!path.empty()){
         if(loading){
             // A new activation after hiding a live controller supersedes
@@ -404,20 +511,32 @@ void Window::destroy(){
     DestroyWindow(win);
 }
 void Window::hide(){
+    if(hiding){reopen=false;reopenPath.clear();return;}
     if(hidden)return;
+    hiding=true;
     hidden=true;
+    paintDeadline=0;
     refreshFrozen=false;
+    detail=false;
+    selectedTask=-1;
     deferredInspect.clear();
     resetInput();
     wheel=0;
     ShowWindow(win,SW_HIDE);
+    hiding=false;
+    if(closing)return;
+    if(reopen){
+        reopen=false;
+        wstring path;
+        path.swap(reopenPath);
+        show(std::move(path));
+        return;
+    }
     setPeriod();
     if(auto tray=FindWindowW(trayClass,nullptr))PostMessageW(tray,checkTrayIcon,0,0);
     if(tasks.empty() && !pending && !launching){destroy();return;}
     // An outstanding confirmation or 60 s filter keeps its controller alive.
     // No redraws or table polling while hidden. The wait set observes its exit.
-    detail=false;
-    selectedTask=-1;
     // Remember the visible list's size before releasing its rows. A restore
     // should fill a shrinking last page but leave a deliberate Page Down alone.
     if(!savedRuleOffset){
@@ -447,8 +566,9 @@ void Window::go(Page target,const Connection* process,wstring path){
         snapshotUpdate=std::move(lastUpdate);
     }
     detail=false; selectedTask=-1; rulesDirty=false; wheel=0;
+    pendingEdit=false;
     page=target; processFilter=process?*process:Connection{};
-    offset=0;inspectPath=std::move(path);query=inspectPath;
+    offset=0;inspectPath=inspectionFilter(std::move(path));query=inspectPath;
     filter=0;
     SetWindowTextW(edit,query.c_str());
     SetFocus(win);
@@ -472,20 +592,20 @@ void Window::closeDialog(){
 }
 bool Window::awaitingConfirmation() const {
     return launching || pending ||
-        std::any_of(tasks.begin(),tasks.end(),[](const Task& task){return !task.since;});
+        std::any_of(tasks.begin(),tasks.end(),[](const Task& task){return !task.active;});
 }
-bool Window::finishLaunch(const wstring& why){
+bool Window::finishLaunch(std::wstring_view why){
     launching=false;
     if(why.empty())return true;
     if(hidden && tasks.empty() && !pending)destroy();
-    else notice(why);
+    else notice(why,true);
     return false;
 }
 void Window::activate(Op op){
     // Validate the active dialog again, independently of the last drawn frame.
     if(!detail || hidden)return;
     if(op==Op::Remove){
-        if(page!=Rules || selectedTask>=0 || selected.id.empty() || selected.customScope)return;
+        if(page!=Rules || loading || rulesDirty || selectedTask>=0 || selected.id.empty() || selected.readOnly())return;
     }else if(page==Processes){
         if(op!=Op::BlockProgram)return;
     }else if(page!=Connections || temporary(chosen)>=0)return;
@@ -500,30 +620,61 @@ void Window::activate(Op op){
     const auto submitted=dialogSerial;
     Job job;
     launching=true;
-    if(!finishLaunch(launchAction(win,op,chosen,selected.id,job)))return;
-    if(closing){releaseJob(job);return;}
-    if(op==Op::Pause){
-        tasks.push_back({std::move(job),0});
-        if(page==Rules && !detail){resetInput();setPeriod();}
-    }else pending=job.process;
+    try{
+        // Reserve storage before handing control to the shell. A successful
+        // launch must be trackable even if the very next allocation fails.
+        if(op==Op::Pause && tasks.size()==tasks.capacity())
+            tasks.reserve(std::min<size_t>(24,2*tasks.size()+1));
+        if(!finishLaunch(launchAction(win,op,chosen,selected.id,job))){
+            releaseJob(job);return;
+        }
+        if(closing){releaseJob(job);return;}
+        if(op==Op::Pause)tasks.push_back({std::move(job)});
+        else{
+            pending=job.process;
+            pendingKind=op==Op::Terminate?PendingKind::Terminate:PendingKind::RuleChange;
+        }
+    }catch(const std::bad_alloc&){
+        releaseJob(job);
+        ++jobFailures;
+        finishLaunch(L"内存不足，未能启动管理操作");
+        return;
+    }
+    if(op==Op::Pause && page==Rules && !detail){resetInput();setPeriod();}
     notice(L"请在确认窗口核对操作范围");
     if(detail && dialogSerial==submitted)closeDialog();
 }
 void Window::checkJobs(){
-    bool changed=false,closeSelected=false;
+    bool tasksChanged=false,closeSelected=false;
+    bool started=false,ended=false;
     const auto previousTasks=tasks.size();
-    if(signaled(pending)){
+    const bool pendingDone=signaled(pending);
+    bool rulesChanged=false,connectionsChanged=false;
+    enum Priority { None, Routine, Completed, Cancelled, Failed };
+    Priority priority=None;
+    const wchar_t* message=nullptr;
+    auto reportJob=[&](Priority level,const wchar_t* text){
+        if(level>priority){priority=level;message=text;}
+    };
+    if(pendingDone){
         DWORD exitCode=1;
         GetExitCodeProcess(pending,&exitCode);
         CloseHandle(pending);pending=nullptr;
         if(exitCode!=0 && exitCode!=2)++jobFailures;
-        notice(exitCode==0?L"操作已完成":exitCode==2?L"操作已取消":L"操作未完成");
-        changed=true;
+        const bool viewer=pendingKind==PendingKind::Viewer;
+        // A viewer can make several changes before it closes. A cancelled
+        // confirmation or a TCP termination cannot change persistent rules.
+        rulesChanged=viewer || (pendingKind==PendingKind::RuleChange && exitCode!=2);
+        connectionsChanged=pendingKind==PendingKind::Terminate && exitCode==0;
+        pendingKind=PendingKind::RuleChange;
+        if(viewer)reportJob(exitCode==0?Routine:Failed,exitCode==0?L"规则查看器已关闭":L"规则查看器异常退出");
+        else reportJob(exitCode==0?Completed:exitCode==2?Cancelled:Failed,
+                       exitCode==0?L"操作已完成":exitCode==2?L"操作已取消":L"操作未完成");
     }
     for(auto i=tasks.begin();i!=tasks.end();){
         if(signaled(i->job.process)){
             DWORD exitCode=1;GetExitCodeProcess(i->job.process,&exitCode);
-            if(detail && page==Connections && i->since && chosen.sameEndpoint(i->job.connection))
+            if(detail && page==Connections && i->active && chosen.sameEndpoint(i->job.connection))
                 closeSelected=true;
             if(detail && page==Rules && selectedTask>=0){
                 const int pos=static_cast<int>(i-tasks.begin());
@@ -531,29 +682,45 @@ void Window::checkJobs(){
                 else if(selectedTask>pos)--selectedTask;
             }
             if(exitCode!=0 && exitCode!=2)++jobFailures;
-            notice(i->since && exitCode!=0?L"临时阻断进程异常退出，请检查连接状态":
-                   i->since?L"临时阻断已解除":exitCode==2?L"操作已取消":
+            if(exitCode==0)ended=true;
+            reportJob(exitCode==0?Routine:!i->active && exitCode==2?Cancelled:Failed,
+                   i->active && exitCode!=0?L"临时阻断进程异常退出，请检查连接状态":
+                   i->active?L"临时阻断已解除":exitCode==2?L"操作已取消":
                    exitCode==0?L"临时阻断已结束":L"未能阻断该连接");
             releaseJob(i->job); i=tasks.erase(i);
-            changed=true;
+            tasksChanged=true;
         }else{
-            if(!i->since && signaled(i->job.ready)){
-                i->since=GetTickCount64();
+            if(!i->active && signaled(i->job.ready)){
+                i->deadline=readPauseDeadline(i->job);
+                i->active=true;
                 if(detail && page==Connections && chosen.sameEndpoint(i->job.connection))
                     resetInput();
-                notice(L"已临时阻断 60 秒，可在拦截规则中提前恢复");
-                changed=true;
+                reportJob(i->deadline?Routine:Failed,i->deadline?L"已临时阻断，可在拦截规则中提前恢复":
+                       L"倒计时不可用，请在拦截规则中检查任务");
+                started=tasksChanged=true;
             }
             ++i;
         }
     }
     if(hidden && tasks.empty() && !pending && !launching){destroy();return;}
-    if(!changed || hidden)return;
-    if(page==Rules && tasks.size()<previousTasks)fitPage();
-    if(page==Rules && detail)rulesDirty=true;
+    if((!pendingDone && !tasksChanged) || hidden)return;
+    // A normal expiry can arrive on the next wait iteration, before the
+    // first notice has even been painted. Keep errors and cancellations.
+    if(priority==Routine && started && ended)message=L"新的临时阻断已生效，另有临时阻断已解除";
+    if(message && (priority>=Cancelled || !importantJobNotice || toast.empty()))
+        notice(message,priority>=Cancelled);
+    // Temporary WFP jobs are local rows. Only a completed management window
+    // can have changed the persistent collection. Discard shifted hit targets
+    // even when no new enumeration is needed.
+    if(page==Rules){
+        if(!detail && (tasksChanged || rulesChanged))resetInput();
+        if(tasks.size()<previousTasks)fitPage();
+        if(detail && rulesChanged)rulesDirty=true;
+    }
     if(closeSelected)closeDialog();
-    if(!detail && (page==Rules ? !closeSelected : !frozen))refresh();
-    setPeriod();
+    // A pause changes only local badges and controls. Do not restart the
+    // live timer here, or frequent task events can postpone the next scan.
+    if(!detail && (page==Rules ? rulesChanged && !closeSelected : connectionsChanged && !frozen))refresh();
     invalidate();
 }
 void Window::choose(int id){
@@ -565,13 +732,21 @@ void Window::choose(int id){
         int pos=offset+id-Row;
         if(pos<0 || pos>=count())return;
         selectedTask=-1;
-        if(page==Connections) chosen=source[view.rows[pos]];
-        if(page==Processes) chosen=source[view.groups[pos].first];
-        if(page==Rules){
-            if(pos<int(tasks.size())){
-                if(!tasks[pos].since){notice(L"请先在管理员窗口确认操作");return;}
-                selectedTask=pos;chosen=tasks[pos].job.connection;
-            }else selected=rules[pos-tasks.size()];
+        try{
+            // Commit only a complete copy, so a failed string allocation
+            // cannot leave a partially changed action identity.
+            if(page==Connections)chosen=Connection(source[view.rows[pos]]);
+            if(page==Processes)chosen=Connection(source[view.groups[pos].first]);
+            if(page==Rules){
+                if(pos<int(tasks.size())){
+                    if(!tasks[pos].active){notice(L"请先在管理员窗口确认操作");return;}
+                    chosen=Connection(tasks[pos].job.connection);selectedTask=pos;
+                }else selected=Rule(rules[pos-tasks.size()]);
+            }
+        }catch(const std::bad_alloc&){
+            resetInput();
+            notice(L"内存不足，无法打开详情");
+            return;
         }
         resetInput();
         wheel=0;
@@ -614,6 +789,10 @@ void Window::choose(int id){
     case DetailClose:closeDialog();break;
     case ClipAddress:copy(page==Rules && selectedTask<0?selected.address:remoteText(chosen));break;
     case ClipPath:copy(page==Rules && selectedTask<0?selected.path:chosen.path());break;
+    case ClipRuleName:
+        if(page==Rules && selectedTask<0 && selected.readOnly() && !selected.id.empty())
+            copy(ruleNamePrefix+selected.id);
+        break;
     case Terminate:activate(Op::Terminate);break;
     case Pause:activate(Op::Pause);break;
     case Target:activate(Op::BlockTarget);break;
@@ -637,7 +816,12 @@ void Window::choose(int id){
         if(awaitingConfirmation())notice(L"请先关闭已打开的管理员窗口");
         else{
             launching=true;
-            finishLaunch(openRuleViewer(win,pending));
+            try{
+                if(finishLaunch(openRuleViewer(win,pending)))pendingKind=PendingKind::Viewer;
+            }catch(const std::bad_alloc&){
+                ++jobFailures;
+                finishLaunch(L"内存不足，无法启动规则查看器");
+            }
         }
         break;
     }
@@ -648,17 +832,33 @@ void Window::key(int vk){
     if(hidden)return;
     if(vk==VK_ESCAPE){
         if(detail)closeDialog();
-        else if(!query.empty())choose(Clear);
+        else if(!query.empty() || pendingEdit)choose(Clear);
         else{focus=Nil;SetFocus(win);invalidate();}
     }else if(vk==VK_TAB){
-        std::vector<int> ids;
-        for(const auto& item:hits)if(item.id && width(item.region)<w)ids.push_back(item.id);
-        if(ids.empty())return;
-        auto it=std::find(ids.begin(),ids.end(),focus);
-        if(GetKeyState(VK_SHIFT)&0x8000)focus=it==ids.begin()?ids.back():*(it-1);
-        else focus=it==ids.end()||it+1==ids.end()?ids.front():*(it+1);
+        // A page crossing invalidates the old traversal order immediately.
+        if(hits.empty() && win)UpdateWindow(win);
+        if(hidden || hits.empty())return;
+        // Native edit focus deliberately clears the previous row selection.
+        // Start traversal at the field, including for Shift+Tab.
+        const int anchor=editing && !detail?Search:focus;
+        int first=Nil,last=Nil,previous=Nil,next=Nil;
+        for(const auto& item:hits){
+            if(!item.id || width(item.region)>=w)continue;
+            if(!first)first=item.id;
+            if(last==anchor && !next)next=item.id;
+            if(item.id==anchor && !previous)previous=last;
+            last=item.id;
+        }
+        if(!first)return;
+        focus=(GetKeyState(VK_SHIFT)&0x8000)?(previous?previous:last):(next?next:first);
         SetFocus(win);invalidate();
-    }else if((vk==VK_RETURN||vk==VK_SPACE)&&hasControl(focus))choose(focus);
+    }else if(vk==VK_RETURN||vk==VK_SPACE){
+        // Consecutive keydowns can outrun WM_PAINT after crossing a page.
+        // Present the new row before accepting it. Failed paints clear focus.
+        const int target=focus,first=offset;
+        if(target>=Row && hits.empty() && win)UpdateWindow(win);
+        if(target==focus && first==offset && hasControl(target))choose(target);
+    }
     else if(!detail){
         if(vk==VK_F5)refresh();
         if(vk==VK_NEXT)choose(Next);
@@ -702,12 +902,7 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
     case WM_COMMAND:
         if(edit && reinterpret_cast<HWND>(lp)==edit){
             if(HIWORD(wp)==EN_CHANGE){
-                wstring value(size_t(GetWindowTextLengthW(edit))+1,L'\0');
-                auto n=GetWindowTextW(edit,value.data(),static_cast<int>(value.size()));
-                value.resize(n);
-                if(value==query)return 0; // Programmatic navigation refreshes once below.
-                if(value!=inspectPath)inspectPath.clear();
-                query=value;offset=0;rebuild();
+                if(readEdit())rebuild();
             }else if(HIWORD(wp)==EN_SETFOCUS || HIWORD(wp)==EN_KILLFOCUS){
                 editing=HIWORD(wp)==EN_SETFOCUS;
                 if(editing)focus=Nil;
@@ -749,21 +944,21 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
             ok=render() && g.end();
         }
         EndPaint(win,&ps);
+        paintDeadline=0;
         if(!hidden && ok)syncEdit();
         if(!ok && !hidden){
             // Never dispatch input against controls from an unpresented
             // frame. Retry later to avoid a loop on persistent target loss.
             ++paintFailures;
             resetInput();
-            SetTimer(win,retryPaint,500,nullptr);
+            if(!SetTimer(win,retryPaint,500,nullptr))paintDeadline=GetTickCount64()+500;
         }
         return 0;
     }
     case WM_TIMER:
         if(wp==tick && !pressed && !frozen && !detail && !hidden && (page==Connections || page==Processes))refresh(true);
         if(wp && wp==noticeTimer){toast.clear();KillTimer(win,noticeTimer);invalidate();}
-        if(wp==clockTick)invalidate();
-        if(wp==retryPaint){KillTimer(win,retryPaint);invalidate();}
+        if(wp==retryPaint){KillTimer(win,retryPaint);paintDeadline=0;invalidate();}
         return 0;
     case WM_MOUSEMOVE:{
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,win,0};
@@ -819,12 +1014,12 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
     case WM_SYSCOMMAND:if((wp&0xFFF0)==SC_MINIMIZE){hide();return 0;}break;
     case WM_CLOSE:hide();return 0;
     case WM_COPYDATA:{
-        if(closing)return FALSE;
         auto tray=FindWindowW(trayClass,nullptr);
         DWORD owner{};
         wstring path;
-        if(!tray || !GetWindowThreadProcessId(tray,&owner) || owner!=GetProcessId(host) ||
-           !receiveInspect(wp,lp,path,tray))return FALSE;
+        if(!tray || !GetWindowThreadProcessId(tray,&owner) || owner!=GetProcessId(host))return FALSE;
+        const auto result=receiveInspect(wp,lp,path,tray,closing);
+        if(result!=TRUE)return result;
         // The path was validated and copied. Do not keep the tray waiting for
         // table acquisition and projection.
         ReplyMessage(TRUE);
@@ -853,7 +1048,7 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
 
 int runWindow(DWORD hostPid,const wstring& inspect){
     Window app;
-    app.inspectPath=inspect;
+    app.inspectPath=inspectionFilter(inspect);
     app.host=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,hostPid);
     if(!app.host)return 1;
     WNDCLASSW wc{};
@@ -894,9 +1089,11 @@ int runWindow(DWORD hostPid,const wstring& inspect){
         if(app.pending)handles[n++]=app.pending;
         for(auto& task:app.tasks){
             handles[n++]=task.job.process;
-            if(!task.since)handles[n++]=task.job.ready;
+            if(!task.active)handles[n++]=task.job.ready;
         }
-        const DWORD wait=app.noticeDeadline?app.noticeWait(GetTickCount64()):INFINITE;
+        DWORD wait=app.noticeDeadline?app.noticeWait(GetTickCount64()):INFINITE;
+        if(app.paintDeadline)wait=std::min(wait,app.paintWait(GetTickCount64()));
+        if(app.nextCountdown)wait=std::min(wait,app.countdownWait(pauseClockMs()));
         DWORD status=MsgWaitForMultipleObjectsEx(n,handles,wait,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if(status==WAIT_FAILED || status==WAIT_OBJECT_0){app.destroy();return 0;}
         if(status<WAIT_OBJECT_0+n)app.checkJobs();

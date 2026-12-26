@@ -1,10 +1,156 @@
 #include "../src/model.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <string_view>
 
 using namespace icm;
 
+static void addressOrder() {
+    struct Endpoint { const wchar_t* text; unsigned port; };
+    const Endpoint ordered[]{
+        {L"", 0}, {L"0.0.0.0", 0},
+        {L"10.0.0.2", 9}, {L"10.0.0.2", 81}, {L"10.0.0.10", 9},
+        {L"10.0.2.1", 65535}, {L"10.0.10.1", 1}, {L"255.255.255.255", 0},
+        {L"::", 0}, {L"::1", 443}, {L"::ffff:192.0.2.2", 100}, {L"::ffff:192.0.2.10", 9},
+        {L"2001:db8::2", 81}, {L"2001:db8::10", 2}, {L"2001:db8:1::", 0},
+        {L"fe80::a", 99}, {L"fe80::a%2", 99}, {L"fe80::a%2", 100}, {L"fe80::a%10", 1},
+        {L"fe80::a%4294967295", 5}, {L"ffff::", 9},
+        // Unexpected text is a separate, deterministic fallback after valid addresses.
+        {L"bad", 1}, {L"fe80::a%", 1}, {L"fe80::a%4294967296", 2}
+    };
+    for (int column : {3, 4}) {
+        std::vector<Connection> rows;
+        for (const auto& e : ordered) {
+            auto& c = rows.emplace_back();
+            c.pid = 100 + static_cast<unsigned>(rows.size() * 13 % std::size(ordered));
+            c.tcp = true;
+            c.v6 = std::wstring_view(e.text).find(L':') != std::wstring_view::npos;
+            (column == 3 ? c.local : c.remote) = e.text;
+            (column == 3 ? c.localPort : c.remotePort) = e.port;
+        }
+        // The input and PID order cannot serve as a substitute for the address key.
+        std::reverse(rows.begin(), rows.end());
+        std::rotate(rows.begin(), rows.begin() + 5, rows.end());
+        for (bool desc : {false, true}) {
+            auto view = project(rows, {}, 0, column, desc);
+            assert(view.rows.size() == rows.size());
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                const auto& c = rows.at(view.rows[i]);
+                const auto& expected = ordered[desc ? rows.size() - i - 1 : i];
+                assert((column == 3 ? c.local : c.remote) == expected.text);
+                assert((column == 3 ? c.localPort : c.remotePort) == expected.port);
+            }
+            view = project(rows, L"10.0.0.", 0, column, desc);
+            assert(view.rows.size() == 3);
+            const auto& first = rows[view.rows.front()];
+            assert((column == 3 ? first.local : first.remote) == (desc ? L"10.0.0.10" : L"10.0.0.2"));
+        }
+    }
+    // Equivalent spellings sort by port, then use the usual stable process tie-breaker.
+    Connection a{true, true, 50, 5, 40, 10, 1, L"::", L"2001:db8::1", {}};
+    auto b = a, c = a;
+    b.remote = L"2001:0DB8:0:0:0:0:0:1";
+    b.pid = 49;
+    c.remotePort = 9;
+    const std::vector<Connection> spellings{a, b, c};
+    assert((project(spellings, {}, 0, 4, false).rows == std::vector<std::size_t>{2,1,0}));
+    assert((project(spellings, {}, 0, 4, true).rows == std::vector<std::size_t>{1,0,2}));
+    std::puts("PASS: numeric local and remote IP, mapped IPv4, scope, port, empty and equivalent addresses");
+}
+
+static void repeatedLocalAddresses() {
+    // Interleave families and ports. A changed scope or a hidden suffix
+    // after NUL must not reuse the previous valid address key.
+    std::vector<Connection> rows;
+    auto add = [&](std::wstring local, unsigned port) {
+        auto& c = rows.emplace_back();
+        c.v6 = local.find(L':') != std::wstring::npos;
+        c.local = std::move(local);
+        c.localPort = port;
+    };
+    add(L"fe80::1%10", 500);
+    add(L"192.0.2.2", 40);
+    add(L"fe80::1%10", 50);
+    add(L"192.0.2.2", 20);
+    add(L"fe80::1%2", 600);
+    add(std::wstring(L"192.0.2.2\0x", 11), 1);
+    add(L"fe80::1%4294967296", 1);
+    add(L"192.0.2.10", 10);
+    add(L"fe80::1%4294967296", 2);
+    add(L"192.0.2.2", 30);
+    add(L"fe80::1%10", 200);
+    std::vector<std::size_t> expected{3,9,1,7,4,2,10,0,5,6,8};
+    assert(project(rows, {}, 0, 3, false).rows == expected);
+    std::reverse(expected.begin(), expected.end());
+    assert(project(rows, {}, 0, 3, true).rows == expected);
+    std::puts("PASS: interleaved local adapters, port ordering, IPv6 scope changes and invalid address suffixes");
+}
+
+static void sharedImages() {
+    Connection a{true, false, 72, 5, 5000, 80, 1, L"192.0.2.2", L"192.0.2.3",
+                 {L"Demo.exe", L"C:\\Apps\\Demo.exe"}};
+    auto b = a, other = a, moved = a;
+    b.pid = 80;
+    b.image = {a.name(), L"D:\\Other\\Demo.exe"};
+    other.pid = 6754;
+    moved.image = {L"New.exe", L"C:\\New.exe"};
+    std::vector<Connection> data{a, b, a, b, other, b, a, moved, a};
+    for (unsigned i = 0; i < data.size(); ++i) data[i].localPort += i;
+    data[3].remote = L"203.0.113.27";
+    for (bool exact : {false, true}) {
+        const auto path = exact ? L"c:\\APPS\\demo.EXE" : L"";
+        const auto query = exact ? L"other" : L"APPS";
+        const auto v = project(data, query, 0, 1, false, 0, path);
+        assert((v.rows == std::vector<std::size_t>{0,2,6,8,4}));
+        const auto groups = project(data, query, 0, 1, false, 0, path, ViewKind::Groups);
+        assert(groups.groups.size() == 2 && groups.groups[0].total == 5 && groups.groups[1].total == 1);
+    }
+    const auto only = [&](const wchar_t* query, std::size_t index) {
+        assert(project(data, query, 0, -1, false).rows == std::vector<std::size_t>{index});
+    };
+    only(L"6754", 4);
+    only(L"5006", 6);
+    only(L"203.0.113.27", 3);
+    only(L"New.exe", 7);
+    assert((project(data, {}, 0, 1, false, 0, b.path()).rows == std::vector<std::size_t>{1,3,5}));
+    assert(project(data, {}, 0, 1, false, 0, moved.path()).rows == std::vector<std::size_t>{7});
+    std::puts("PASS: shared short images, interleaved path matches, PID, port and address isolation");
+}
+
+static void searchFields() {
+    Connection base{true, true, 4294967295u, 5, 50100, 443, 1, L"fe80::5%14", L"2001:db8::face",
+                    {L"Git.exe", L"C:\\Projects\\Git.exe"}};
+    auto second = base, shared = base, changed = base;
+    second.remote = L"::ffff:192.0.2.1";
+    shared.pid = 7;
+    changed.image = {L"新程序.exe", L"D:\\新程序.exe"};
+    const std::vector<Connection> data{base, shared, second, changed};
+    const auto check = [&](const wchar_t* text, std::vector<std::size_t> expected, size_t groups) {
+        auto view = project(data, text, 0, -1, false);
+        std::sort(view.rows.begin(), view.rows.end());
+        assert(view.rows == expected);
+        const auto byPid = project(data, text, 0, -1, false, 0, {}, ViewKind::Groups);
+        assert(byPid.groups.size() == groups);
+    };
+    check(L"4294967295", {0,2,3}, 1);
+    check(L"7295", {0,2,3}, 1);
+    check(L"GiT", {0,1,2}, 2);
+    check(L"新程序", {3}, 1);
+    check(L"absent.exe", {}, 0);
+    check(L"FACE", {0,1,3}, 2);
+    check(L"%14]:50100", {0,1,2,3}, 2);
+    check(L"FFFF:192.0.2.1", {2}, 1);
+    assert(project(data, L"4294967295", 0, -1, false, 0, changed.path()).rows ==
+           std::vector<std::size_t>{3});
+    std::puts("PASS: PID cache, name-only misses, mixed paths, IPv6 hex and numeric scopes");
+}
+
 int main() {
+    addressOrder();
+    repeatedLocalAddresses();
+    sharedImages();
+    searchFields();
     Connection local{true, false, 40, 5, 57000, 8080, 100,
         L"127.0.0.1", L"127.0.0.1", {L"Browser.exe", L"C:\\Apps\\Browser.exe"}};
     Connection web{true, false, 40, 5, 57001, 443, 100,
@@ -225,11 +371,26 @@ int main() {
             assert(g.first<burst.size() && g.total==100 && g.tcp+g.udp==g.total);
         }
         const auto one = project(burst, {}, 0, i, true, 1000+i, exact);
-        assert(one.rows.size()==100);
+        assert(one.rows.size()==100 && one.rows.capacity()<200);
         for(auto index : one.rows)assert(burst.at(index).pid==1000u+i);
         page = project({}, {}, 0, -1, false);
         assert(page.rows.empty() && page.groups.empty());
     }
     std::puts("PASS: 10000 rows, 100 PIDs, all sort columns, unique indices and empty-table recovery");
+    // Dense prefixes must not cause a full-size allocation on sparse queries.
+    for (size_t i=0;i<burst.size();++i)burst[i].pid=i<1600?100:200;
+    for (int column=-1;column<6;++column) {
+        const auto none=project(burst,L"absent-name-xyz",0,column,false);
+        assert(none.rows.empty() && !none.rows.capacity() && none.processes==2);
+        const auto prefix=project(burst,{},0,column,false,100);
+        assert(prefix.rows.size()==1600 && prefix.rows.capacity()<2000);
+        for (auto i:prefix.rows)assert(i<1600);
+        const auto unfiltered=project(burst,{},0,column,false);
+        const auto tcp=project(burst,{},2,column,false);
+        auto expected=unfiltered.rows;
+        std::erase_if(expected,[&](size_t i){return !burst[i].tcp;});
+        assert(expected==tcp.rows);
+    }
+    std::puts("PASS: filtered index sizing and order for empty, clustered and broad matches");
     std::puts("PASS: indexed rows, process views, search, counts, deterministic sorting and endpoints");
 }

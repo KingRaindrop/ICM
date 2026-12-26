@@ -49,6 +49,10 @@ struct FrameCheck {
 
 static bool patchTest(const std::vector<Connection>& sample,float scale,Page page,bool compact){
     Window ui;
+    // Synthetic app paths have no icons. Keep both sides of every pixel
+    // comparison on the same side of their retry deadline, even on slow
+    // machines. The dedicated extraction tests advance this clock explicitly.
+    ui.g.iconTestTime=1;
     UINT width=UINT((compact?900:1180)*scale), height=UINT((compact?555:746)*scale);
     ui.scale=scale;ui.w=width/scale;ui.h=height/scale;
     ui.page=page;ui.darkMode=compact;ui.t=palette(5,compact);
@@ -427,6 +431,31 @@ int preview(){
            !ui.g.end() || ui.g.failNextIcon!=(attempt==2))return 50;
     }
     ui.g.failNextIcon=false;
+    // Advance a test clock across extraction deadlines without sleeping.
+    // A locked file may recover. A permanently missing icon must stop probing.
+    for(bool recover:{true,false}){
+        if(!ui.g.offscreen(64,64))return 5;
+        ui.g.iconTestTime=100;
+        ui.g.extractions=0;
+        ui.g.failExtraction=true;
+        const auto icon=box(0,0,32,32);
+        if(!ui.g.begin(0xffffff) || ui.g.appIcon(exe,icon) || ui.g.appIcon(exe,icon) ||
+           !ui.g.end() || !ui.g.canPatch() || ui.g.extractions!=1)return 51;
+        ui.g.failExtraction=!recover;
+        ui.g.iconTestTime=1099;
+        if(!ui.g.begin(0xffffff) || ui.g.appIcon(exe,icon) || !ui.g.end() ||
+           !ui.g.canPatch() || ui.g.extractions!=1)return 52;
+        ui.g.iconTestTime=1100;
+        if(ui.g.canPatch() || !ui.g.beginUpdate() || ui.g.appIcon(exe,icon) ||
+           !ui.g.end() || ui.g.extractions!=1)return 53;
+        for(auto time:{1100,6099,6100,100000}){
+            ui.g.iconTestTime=time;
+            if(!ui.g.begin(0xffffff) || ui.g.appIcon(exe,icon)!=recover || !ui.g.end() ||
+               !ui.g.canPatch() || ui.g.extractions!=(!recover && time>=6100?3u:2u))return 54;
+        }
+    }
+    ui.g.failExtraction=false;
+    ui.g.iconTestTime=0;
     ui.page=Connections;
     ui.darkMode=false;ui.accent=3;ui.t=palette(ui.accent,ui.darkMode);
     ui.chosen=ui.source[ui.view.rows[0]];ui.detail=true;
@@ -440,6 +469,15 @@ int preview(){
     ui.page=Rules;
     ui.error=L"没有权限访问防火墙规则，请检查管理员权限及系统策略。";
     if(!draw(L"build\\rules.png"))return 1;
+    // Render a real-width identifier and a scoped rule on the compact layout.
+    ui.error.clear();
+    ui.rules={{L"{31415926-5358-9793-2384-626433832795}",L"",L"",0,0,true,true,true},
+              {L"B",L"C:\\Apps\\browser.exe",L"203.0.113.23",443,6,true}};
+    if(!draw(L"build\\rules-custom.png"))return 51;
+    ui.choose(Row);
+    if(!ui.detail || !draw(L"build\\rule-readonly.png") || !ui.hasControl(ClipRuleName) || ui.hasControl(DeleteRule) ||
+       ui.hasControl(ClipAddress) || ui.hasControl(ClipPath))return 52;
+    ui.closeDialog();
     // Include the constrained 410-pixel client height where a one-DIP gap
     // formerly left a clipped hover highlight on the first table row.
     for(float s:{410.f/520.f,1.f,1.25f,1.5f,1.75f,2.f})

@@ -19,12 +19,23 @@ bool sameImage(HWND window) {
     std::unique_ptr<void,decltype(&CloseHandle)> process(
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid),CloseHandle);
     if (!process) return false;
-    constexpr DWORD capacity=32768;
-    std::unique_ptr<wchar_t[]> paths(new(std::nothrow) wchar_t[capacity*2]);
-    if (!paths) return false;
-    auto self=paths.get(), other=self+capacity;
+    // Most paths fit in the usual Win32 buffer. Only a long peer path
+    // can match a long local path, so grow both buffers on demand.
+    wchar_t local[MAX_PATH*2];
+    std::unique_ptr<wchar_t[]> paths;
+    DWORD capacity=MAX_PATH;
+    auto other=local;
     DWORD count=capacity;
-    if (!QueryFullProcessImageNameW(process.get(),0,other,&count) || !count) return false;
+    if (!QueryFullProcessImageNameW(process.get(),0,other,&count)) {
+        if (GetLastError()!=ERROR_INSUFFICIENT_BUFFER) return false;
+        capacity=count=32768;
+        paths.reset(new(std::nothrow) wchar_t[capacity*2]);
+        if (!paths) return false;
+        other=paths.get();
+        if (!QueryFullProcessImageNameW(process.get(),0,other,&count)) return false;
+    }
+    if (!count || count>=capacity) return false;
+    auto self=other+capacity;
     auto matches=[&](DWORD n) {
         return n==count && n<capacity && CompareStringOrdinal(self,n,other,count,TRUE)==CSTR_EQUAL;
     };
@@ -36,14 +47,14 @@ bool sameImage(HWND window) {
 }
 
 constexpr UINT trayEvent = WM_APP + 1, openWindow = WM_APP + 10, closeWindow = WM_APP + 11;
-enum class Delivery { Accepted, Rejected, Unavailable, TimedOut };
+enum class Delivery { Accepted, Rejected, Closing, Unavailable, TimedOut };
 
 Delivery sendActivation(HWND dest, UINT message, WPARAM wp, LPARAM lp, UINT timeout) {
     DWORD_PTR reply{};
     SetLastError(ERROR_SUCCESS);
     if (SendMessageTimeoutW(dest, message, wp, lp, SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT|SMTO_BLOCK,
                             timeout, &reply)) {
-        if (message==openWindow && reply==openUnavailable) return Delivery::Unavailable;
+        if (reply==openUnavailable) return Delivery::Closing;
         return message==WM_COPYDATA && !reply ? Delivery::Rejected : Delivery::Accepted;
     }
     // A timeout can be reported even when the receiving procedure has begun.
@@ -75,7 +86,7 @@ struct Host {
     bool registering{}, taskbarChanged{}, closing{};
     UINT_PTR iconTimer{}, openTimer{}, nextTimer{};
     DWORD request{};
-    bool checkingStartup{}, uncertain{};
+    bool checkingStartup{}, startupInspect{}, uncertain{};
     HANDLE child{};
     std::wstring inspect;
     DWORD pid{};
@@ -134,7 +145,7 @@ struct Host {
         if (openTimer) KillTimer(window,openTimer);
         openTimer=0;
         openRetries=0;
-        checkingStartup=uncertain=false;
+        checkingStartup=startupInspect=uncertain=false;
         inspect.clear();
     }
 
@@ -168,6 +179,7 @@ struct Host {
             MessageBoxW(window, L"无法打开 ICM 窗口，请检查程序路径和运行权限。", L"ICM", MB_ICONERROR);
             return;
         }
+        const bool inspection=!inspect.empty();
         cancelOpen();
         CloseHandle(pi.hThread);
         child = pi.hProcess;
@@ -176,6 +188,7 @@ struct Host {
         // CreateProcess can succeed before the window fails to initialize.
         // Observe startup briefly without ever launching a replacement here.
         checkingStartup=true;
+        startupInspect=inspection;
         if (!schedule()) reportFailure();
     }
 
@@ -184,16 +197,18 @@ struct Host {
         auto note = icon;
         note.uFlags = NIF_INFO;
         note.dwInfoFlags = NIIF_WARNING;
+        const bool inspection=startupInspect || !inspect.empty();
         if (unconfirmed) {
             wcscpy_s(note.szInfoTitle, L"ICM · 未收到窗口确认");
-            wcscpy_s(note.szInfo, inspect.empty() ? L"窗口已关闭。如需打开，请稍后点击托盘图标重试。"
+            wcscpy_s(note.szInfo, !inspection ? L"窗口已关闭。如需打开，请稍后点击托盘图标重试。"
                 : L"窗口已关闭。如需查看所选程序的连接，请稍后右键重试。");
         } else if (checkingStartup && child) {
             wcscpy_s(note.szInfoTitle, L"ICM · 无法确认窗口状态");
-            wcscpy_s(note.szInfo, L"已请求启动 ICM。如果窗口没有出现，请稍后点击托盘图标重试。");
+            wcscpy_s(note.szInfo, !inspection ? L"已请求启动 ICM。如果窗口没有出现，请稍后点击托盘图标重试。"
+                : L"已请求启动 ICM。如果窗口没有出现，请确认文件仍存在，稍后再次右键查看。");
         } else {
             wcscpy_s(note.szInfoTitle, L"ICM · 未能打开窗口");
-            wcscpy_s(note.szInfo, inspect.empty() ? L"请稍后点击托盘图标，重新打开 ICM。"
+            wcscpy_s(note.szInfo, !inspection ? L"请稍后点击托盘图标，重新打开 ICM。"
                 : L"未能显示所选程序的连接。请确认文件仍存在，稍后再次右键查看。");
         }
         cancelOpen();
@@ -231,6 +246,9 @@ struct Host {
             if (result==Delivery::Accepted) {cancelOpen();return;}
             if (result==Delivery::Rejected) {reportFailure();return;}
             if (result==Delivery::TimedOut) uncertain=true;
+            // The closing UI checks inspection receipts first. This specific
+            // request was never applied, even if an earlier send timed out.
+            if (result==Delivery::Closing && !inspect.empty()) uncertain=false;
         }
         // Handle an activation arriving between DestroyWindow and process exit.
         // Never start a duplicate while the original child is still alive.
@@ -343,7 +361,7 @@ LRESULT CALLBACK trayProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         std::wstring path;
         // Removing the shell icon can dispatch a final synchronous request.
         // Never acknowledge work that show() can no longer accept.
-        if (host->closing || !receiveInspect(wp,lp,path)) return FALSE;
+        if (host->closing || receiveInspect(wp,lp,path)!=TRUE) return FALSE;
         // The validated payload is now owned by this process. Let the
         // forwarding launcher release its startup mutex before opening the UI.
         ReplyMessage(TRUE);
@@ -378,7 +396,7 @@ bool validInspectPath(const std::wstring& path) {
     return attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY);
 }
 
-bool receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected) {
+LRESULT receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected, bool closing) {
     const auto sender=reinterpret_cast<HWND>(wp);
     const auto data=reinterpret_cast<const COPYDATASTRUCT*>(lp);
     if (!data || static_cast<DWORD>(data->dwData)!=inspectMessage || !data->lpData ||
@@ -408,6 +426,12 @@ bool receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected) {
     }
     path.assign(text,chars-1);
     const bool accepted=validInspectPath(path);
+    // Never issue a receipt for work left to the next UI. Older, unnumbered
+    // senders only understand TRUE/FALSE, so keep their shutdown rejection.
+    if (closing) {
+        path.clear();
+        return request && accepted ? openUnavailable : FALSE;
+    }
     if (request) {
         last={expected,request,accepted};
         // A file lookup may outlast SendMessageTimeout. Cancel any outstanding
@@ -417,20 +441,47 @@ bool receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected) {
     return accepted;
 }
 
+namespace {
+// Both startup and shutdown own this gate through discovery. Shutdown
+// keeps it until the old host has exited, so a following launch cannot
+// post its request behind a queued WM_CLOSE.
+struct ReleaseGate {
+    void operator()(HANDLE gate) const { ReleaseMutex(gate); CloseHandle(gate); }
+};
+std::unique_ptr<void,ReleaseGate> lockTray(DWORD timeout) {
+    HANDLE gate = CreateMutexW(nullptr, FALSE, trayMutex);
+    if (!gate) return {};
+    DWORD wait = WaitForSingleObject(gate, timeout);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        CloseHandle(gate);
+        return {};
+    }
+    return std::unique_ptr<void,ReleaseGate>(gate);
+}
+}
+
 int requestTrayExit() {
+    constexpr DWORD budget=4000;
+    const auto start=GetTickCount64();
+    auto gate=lockTray(budget);
+    if (!gate) return 1;
     auto host=FindWindowW(trayClass,nullptr);
-    return !host || PostMessageW(host,WM_CLOSE,0,0) ? 0 : 1;
+    if (!host) return 0;
+    DWORD pid{};
+    if (!GetWindowThreadProcessId(host,&pid) || !pid || pid==GetCurrentProcessId()) return 1;
+    std::unique_ptr<void,decltype(&CloseHandle)> process(OpenProcess(SYNCHRONIZE,FALSE,pid),CloseHandle);
+    DWORD owner{};
+    if (!process || FindWindowW(trayClass,nullptr)!=host ||
+        !GetWindowThreadProcessId(host,&owner) || owner!=pid) return 1;
+    if (!PostMessageW(host,WM_CLOSE,0,0)) return 1;
+    const auto elapsed=GetTickCount64()-start;
+    const DWORD remaining=elapsed>=budget ? 0 : budget-static_cast<DWORD>(elapsed);
+    return WaitForSingleObject(process.get(),remaining)==WAIT_OBJECT_0 ? 0 : 1;
 }
 
 int runTray(bool startHidden, const std::wstring& inspect) {
-    // Serialize discovery + creation during simultaneous double launches.
-    HANDLE gate = CreateMutexW(nullptr, FALSE, trayMutex);
+    auto gate=lockTray(5000);
     if (!gate) return 1;
-    DWORD wait = WaitForSingleObject(gate, 5000);
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
-        CloseHandle(gate);
-        return 1;
-    }
     HWND existing = FindWindowW(trayClass, nullptr);
     if (existing) {
         bool delivered=true;
@@ -447,8 +498,6 @@ int runTray(bool startHidden, const std::wstring& inspect) {
                 if (sender) DestroyWindow(sender);
             }
         }
-        ReleaseMutex(gate);
-        CloseHandle(gate);
         return delivered?0:1;
     }
 
@@ -459,7 +508,7 @@ int runTray(bool startHidden, const std::wstring& inspect) {
     constexpr auto runningName=L"Local\\ICM.Running.Installed";
 #endif
     std::unique_ptr<void,decltype(&CloseHandle)> running(CreateMutexW(nullptr,FALSE,runningName),CloseHandle);
-    if (!running) { ReleaseMutex(gate); CloseHandle(gate); return 1; }
+    if (!running) return 1;
 #endif
     Host host;
     WNDCLASSW wc{};
@@ -470,8 +519,7 @@ int runTray(bool startHidden, const std::wstring& inspect) {
     if (RegisterClassW(&wc))
         CreateWindowExW(WS_EX_TOOLWINDOW, trayClass, L"ICM", WS_POPUP,
                         0, 0, 0, 0, nullptr, nullptr, wc.hInstance, &host);
-    ReleaseMutex(gate);
-    CloseHandle(gate);
+    gate.reset();
     if (!IsWindow(host.window)) return 1;
     if (!startHidden) host.show(inspect);
     MSG msg{};

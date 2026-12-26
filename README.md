@@ -161,7 +161,11 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 ## 开发与验证
 
+当前工作区的未发布变更见[更新日志](CHANGELOG.md#未发布)和[二十四项修复验证](docs/validation-twenty-four-fixes.md)。开发版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
+
 需要 Visual Studio 2022 Build Tools 的 MSVC x64 工具链及 Windows SDK。使用 `C++20`、Win32、Direct2D 和 DirectWrite，静态链接 `C++` 运行库。资源图标已包含。打包另需 Inno Setup 7 x64。自签名构建与验签请使用 PowerShell 7.4 或更高版本，详见[开发者构建](docs/installer.md#开发者构建)。日常运行无需安装额外运行库。
+
+`release.cmd` 优先使用 PowerShell 7，找不到 `pwsh.exe` 时回退到 Windows PowerShell 5.1。所选环境需允许执行项目脚本。若提示脚本被阻止，可用 `Get-ExecutionPolicy -List` 查看限制。发行入口不会更改执行策略。
 
 <details>
 <summary><strong>构建、打包和测试命令</strong></summary>
@@ -172,19 +176,21 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 | `.\release.cmd -Bootstrap` | 缺少 Inno Setup 7 时，下载并核对固定版本工具链。 |
 | `.\release.cmd -WizardTest -FileTest` | 运行中英文原生界面、文件安装与卸载测试，再打包。 |
 | `.\release.cmd -Test` | 在当前用户环境实际创建随机标识的测试注册表项、快捷方式、右键命令，验证升级和卸载。 |
-| `.\build.cmd` | 仅在项目内生成开发用便携版 `dist\ICM.exe`。重新编译前先从托盘退出运行中的旧版。 |
-| `.\tests\run.cmd` | 执行 TCP/UDP 回环、进程分组与筛选、模拟提权操作、模拟双向过滤和防火墙内存草稿测试。无权读取规则时标记 SKIP。 |
+| `.\release.cmd -StageOnly -HistoryTest` | 使用本地 Git 中的 1.0.5 源码构建旧安装器，验证历史升级、修复与卸载。测试使用随机标识，正式发行目录保持不变。 |
+| `.\build.cmd` | 开发用便携版输出到 `build\dev\ICM.exe`。重新编译前先从托盘退出运行中的开发版。 |
+| `pwsh -NoProfile -File .\tests\development.ps1` | 在独立副本执行默认构建，核对开发版通道和已有发行文件。成功后清理本次副本，失败时保留现场。 |
+| `.\tests\run.cmd` | 执行 TCP/UDP 回环、列表筛选和排序、模拟管理操作、窗口交互、防火墙内存草稿、中英文规则查看器、开发构建隔离与发行回滚测试。无权读取规则时标记 SKIP。 |
 | `.\tests\interactions.cmd --stress` | 执行 100 万步离线交互压力测试，覆盖刷新、筛选、分页、缩放和任务切换。 |
 | `.\tests\snapshot-bench.cmd ..\ICM-1.0.4\src` | 与相邻目录中的 1.0.4 源码对比快照、排序、筛选和内存分配。 |
 | `.\tests\view-bench.cmd ..\ICM-1.0.4\src` | 对比连接列表与进程分组的顺序、计数及构建耗时。 |
 | `.\build.cmd preview` | 构建独立的离屏预览测试程序。 |
 | `.\build\preview.exe --preview` | 用模拟连接生成界面预览，检查控件响应，并在五档 DPI 下对比局部刷新和完整重绘。 |
-| `.\tests\performance.ps1 -Seconds 30 -WarmupSeconds 4 -Output .\build\performance.json` | 用无配置的便携版按秒采样托盘与前台，保存结果并正常退出。 |
+| `.\tests\performance.ps1 -Seconds 30 -WarmupSeconds 4 -Output .\build\performance.json` | 默认采样发行目录中无配置的便携版。测试开发版时添加 `-Exe .\build\dev\ICM.exe`。 |
 | `.\build\preview.exe --soak 60` | 运行 60 秒离屏压力测试。将参数改为 43200 可测试 12 小时，休眠时间不计入。日志位于预览程序旁的 soak 子目录。 |
 | `.\tests\soak-report.ps1 -Path <metrics.csv 路径>` | 检查测试时长、绘制结果、点击区域与 DPI 覆盖，并汇总句柄与内存。 |
-| `.\tests\tray.ps1 -Seconds 20` | 在没有运行中实例时测量空闲托盘进程，测试后自行退出。 |
-| `.\dist\ICM.exe --tray` | 仅启动托盘。 |
-| `.\dist\ICM.exe --exit` | 正常退出当前会话的 ICM。 |
+| `.\tests\tray.ps1 -Seconds 20` | 在没有运行中实例时测量发行目录中便携版的空闲托盘进程，测试后自行退出。 |
+| `.\build\dev\ICM.exe --tray` | 仅启动开发版托盘。 |
+| `.\build\dev\ICM.exe --exit` | 退出当前会话的开发版 ICM，等待托盘进程结束。等待超时会返回失败。 |
 
 普通回归使用模拟规则与回环连接。[1.0.3 的五项独立网络验证](docs/validation-1.0.3.md)使用自建连接、Ubuntu 回显端和一条临时创建的专用出站规则。完整复测条件见[受控网络测试说明](tests/live-network.md)。
 

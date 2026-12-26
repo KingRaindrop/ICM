@@ -5,6 +5,8 @@ const
   PrefsKey = '{#Root}\Preferences';
 var
   InstalledDir, InstalledVersion, OldCoreHash, OldGuideHash, OldOptions: String;
+  DesktopHash, StartHash: String;
+  DesktopPending, StartPending: Boolean;
   RecoverComponents: Boolean;
   IsRepair, Installing, Completed, NewDesktop, NewStart, NewVerb, NewGuide, NewCore, NewFolder: Boolean;
   InstallPath, ValidationError, PreviousUninstaller: String;
@@ -59,6 +61,41 @@ begin
   Result := True;
 end;
 
+#ifndef FileTest
+function SavedShortcutHash(const Name, Dir: String; var Pending: Boolean): String;
+var Saved, Location: String;
+begin
+  Result := '';
+  { Old installers did not store link digests. A present but damaged
+    record is different and never grants permission to replace a link. }
+  if RegValueExists(HKCU,StateKey,Name) then begin
+    if not RegQueryStringValue(HKCU,StateKey,Name,Result) or
+       (not ValidFileDigest(Result) and
+        ((Copy(Result,1,1)<>'@') or not RegQueryStringValue(HKCU,StateKey,'Location',Location)
+         or not SamePath(Dir,Location))) then Result := 'invalid';
+  end;
+  { A deselected task is never restored from a stale digest alone. Pending
+    removal requires the original, verified digest and matching location. }
+  Pending := ValidFileDigest(Result) and
+    RegQueryStringValue(HKCU,StateKey,'Pending'+Name,Saved) and (Saved=Result) and
+    RegQueryStringValue(HKCU,StateKey,'Location',Location) and SamePath(Dir,Location);
+end;
+#endif
+
+function PendingGuideRemoval(const Dir: String): Boolean;
+#ifndef FileTest
+var Pending, Location: String;
+#endif
+begin
+  Result := ValidFileDigest(OldGuideHash) and
+#ifdef FileTest
+    (GetIniString('State','PendingGuideSHA256','',AddBackslash(Dir)+'ICM.test.ini')=OldGuideHash);
+#else
+    RegQueryStringValue(HKCU,StateKey,'PendingGuideSHA256',Pending) and (Pending=OldGuideHash) and
+    RegQueryStringValue(HKCU,StateKey,'Location',Location) and SamePath(Dir,Location);
+#endif
+end;
+
 { Never infer ownership from the file name. A confirmed deselection takes
   precedence over stale hashes left by older installers. On this exact
   version, recover a damaged digest only from an identical packaged file. }
@@ -73,12 +110,15 @@ begin
     independent evidence that the optional guide was selected. }
   WithGuide := (Components='core,guide') or (Components='guide,core');
   RecoverComponents := (Components<>'core') and not WithGuide;
-  if (Components='core') or (RecoverComponents and not ValidFileDigest(OldGuideHash)) then
+  if ((Components='core') and not PendingGuideRemoval(Dir)) or
+     (RecoverComponents and not ValidFileDigest(OldGuideHash)) then
     OldGuideHash := '';
 #ifdef FileTest
   RecordPath := AddBackslash(Dir)+'ICM.test.ini';
   if GetIniString('State','Version','',RecordPath)<>'{#AppVersion}' then exit;
 #else
+  DesktopHash := SavedShortcutHash('DesktopSHA256',Dir,DesktopPending);
+  StartHash := SavedShortcutHash('StartSHA256',Dir,StartPending);
   if not RegQueryStringValue(HKCU,InstallRecord,'InstallLocation',RecordPath) or
      not SamePath(Dir,RecordPath) or
      not RegQueryStringValue(HKCU,InstallRecord,'DisplayVersion',Version) or
@@ -212,20 +252,133 @@ function ProbeFile(Name: String; Access, Sharing: Cardinal; Security: THandle;
 function CloseProbe(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
-function IsOurShortcut(const Link, Dir: String): Boolean;
-var Shell, Shortcut: Variant; Target, Args: String;
+{ A zero-access handle can identify the file even during a read-sharing
+  violation. A replacement or edit invalidates this provisional identity. }
+function FileStamp(const Path: String): String;
+var H: THandle; Info: TProbeFileInfo;
 begin
-  Result := False;
-  if not FileExists(Link) or not PlainFile(Link) then exit;
+  Result := '';
+  H := ProbeFile(Path,0,7,0,3,$00200000,0);
+  if H=THandle(-1) then exit;
   try
+    if not ProbeFileInfo(H,Info) or ((Info.Attributes and $410)<>0) or (Info.Links<>1) or
+       ((Info.IndexHigh=0) and (Info.IndexLow=0)) then exit;
+    Result := '@'+IntToStr(Info.Volume)+'-'+IntToStr(Info.IndexHigh)+'-'+IntToStr(Info.IndexLow)+
+      '-'+IntToStr(Info.CreatedHigh)+'-'+IntToStr(Info.CreatedLow)+'-'+IntToStr(Info.WrittenHigh)+
+      '-'+IntToStr(Info.WrittenLow)+'-'+IntToStr(Info.SizeHigh)+'-'+IntToStr(Info.SizeLow);
+  finally
+    CloseProbe(H);
+  end;
+end;
+
+type TShortcutStatus = (ShortcutUnknown, ShortcutOurs, ShortcutForeign);
+     TRemovalStatus = (RemovalDone, RemovalForeign, RemovalBusy);
+function ShortcutStatus(const Link, Dir, Expected: String; var Digest: String): TShortcutStatus;
+var Shell, Shortcut: Variant; Target, Args, Work, Icon, Hotkey, Description: String; Style: Integer;
+begin
+  Result := ShortcutUnknown;
+  if not PlainFile(Link) then begin Result := ShortcutForeign; exit; end;
+  try
+    Digest := GetSHA256OfFile(Link);
+    if (Copy(Expected,1,1)='@') then begin
+      if FileStamp(Link)<>Expected then begin Result := ShortcutForeign; exit; end;
+    end else if (Expected<>'') and (CompareText(Expected,Digest)<>0) then begin
+      Result := ShortcutForeign; exit;
+    end;
     Shell := CreateOleObject('WScript.Shell');
     Shortcut := Shell.CreateShortcut(Link);
     Target := Shortcut.TargetPath;
+    if Target='' then exit;
     Args := Shortcut.Arguments;
-    Result := SamePath(Target,AddBackslash(Dir)+'ICM.exe') and (Args='');
+    Work := Shortcut.WorkingDirectory;
+    Icon := Shortcut.IconLocation;
+    Hotkey := Shortcut.Hotkey;
+    Description := Shortcut.Description;
+    Style := Shortcut.WindowStyle;
+    { These are the defaults written by the current and legacy [Icons]
+      entries. A matching path alone cannot identify a customized link. }
+    if SamePath(Target,AddBackslash(Dir)+'ICM.exe') and (Args='') and SamePath(Work,Dir)
+       and (Icon=',0') and (Hotkey='') and (Description='') and (Style=1) then
+      Result := ShortcutOurs
+    else Result := ShortcutForeign;
   except
-    Log('Shortcut ownership unavailable. Leaving it unchanged.');
+    Log('Shortcut ownership unavailable: '+GetExceptionMessage);
   end;
+end;
+
+{ Only called for a recorded task or a link created by this installation.
+  A shell reader may briefly hold the link after preflight. Recheck the
+  original bytes, target and arguments on every retry. }
+function RemoveOwnedShortcut(const Link, Dir, Expected: String): TRemovalStatus;
+var Attempt: Integer; Digest, Current: String; Status: TShortcutStatus;
+#ifdef TestTag
+    Busy, Hold: TFileStream;
+#endif
+begin
+  Result := RemovalDone;
+  Digest := Expected;
+#ifdef TestTag
+  Hold := nil;
+  if FileExists(Link) and PlainFile(Link) then begin
+    if ExpandConstant('{param:ICMTestBusyShortcut|}')='4' then Hold := TFileStream.Create(Link,$0010);
+    if ExpandConstant('{param:ICMTestBusyShortcut|}')='5' then Hold := TFileStream.Create(Link,$0020);
+  end;
+  try
+#endif
+  for Attempt := 1 to 4 do begin
+    if Attempt>1 then Sleep(120);
+    if not FileExists(Link) then exit;
+    if not PlainFile(Link) then begin Result := RemovalForeign; exit; end;
+    try
+#ifdef TestTag
+      Busy := nil;
+      if ((Attempt=1) and (ExpandConstant('{param:ICMTestBusyShortcut|}')='2')) or
+         ((Attempt=2) and (ExpandConstant('{param:ICMTestBusyShortcut|}')='3')) then
+        Busy := TFileStream.Create(Link,$0010);
+      try
+#endif
+        Status := ShortcutStatus(Link,Dir,Digest,Current);
+#ifdef TestTag
+      finally
+        if Busy<>nil then Busy.Free;
+      end;
+#endif
+      if Status=ShortcutForeign then begin
+        Result := RemovalForeign;
+        Log('ICM preserved foreign shortcut: '+Link);
+        exit;
+      end;
+      if Status=ShortcutOurs then begin
+        Digest := Current;
+#ifdef TestTag
+        Busy := nil;
+        if (Attempt=1) and ((ExpandConstant('{param:ICMTestBusyShortcut|}')='1') or
+           (ExpandConstant('{param:ICMTestBusyShortcut|}')='3')) then
+          Busy := TFileStream.Create(Link,$0020);
+        try
+#endif
+          if DeleteFile(Link) then begin
+            if Attempt>1 then Log('ICM shortcut removed on retry: '+Link);
+            exit;
+          end;
+          Log('ICM shortcut deletion failed: '+Link);
+#ifdef TestTag
+        finally
+          if Busy<>nil then Busy.Free;
+        end;
+#endif
+      end;
+    except
+      Log('ICM shortcut removal unavailable: '+GetExceptionMessage);
+    end;
+  end;
+  Result := RemovalBusy;
+  Log('ICM could not verify or remove shortcut: '+Link);
+#ifdef TestTag
+  finally
+    if Hold<>nil then Hold.Free;
+  end;
+#endif
 end;
 
 { OPEN_EXISTING, share read/write/delete. This neither deletes nor
@@ -280,19 +433,115 @@ function StartLink: String;
 begin Result := ExpandConstant('{userprograms}\{#Identity}.lnk'); end;
 
 #ifndef FileTest
-function CheckShortcut(const Link, Dir, Task: String; Selected: Boolean): String;
+{ An in-place update uses the same target. Leave existing shortcuts intact,
+  including when a later installer step forces a rollback. }
+function CreateDesktopLink: Boolean;
+begin Result := not FileExists(DesktopLink); end;
+function CreateStartLink: Boolean;
+begin Result := not FileExists(StartLink); end;
+{ The absence of a shortcut at preflight does not prove creation. Only
+  the icon creation callback authorizes cleanup after a failed install. }
+#ifdef TestTag
+var HeldDesktop, HeldStart: TFileStream;
+#endif
+function CreatedShortcutId(const Link: String): String;
+begin
+  { Capture the exact digest before shell extensions can delay registration.
+    If a reader got there first, require matching file identity, size and
+    times as well as all normal link properties before adopting any digest. }
+  Result := FileStamp(Link);
+  try
+    if PlainFile(Link) then Result := GetSHA256OfFile(Link);
+  except
+    Log('ICM shortcut digest deferred: '+Link);
+  end;
+  if Result='' then Result := 'unverified';
+end;
+procedure CreatedDesktopLink;
+begin
+  NewDesktop := True;
+#ifdef TestTag
+  if ExpandConstant('{param:ICMTestBusyShortcut|}')='6' then HeldDesktop := TFileStream.Create(DesktopLink,$0010);
+#endif
+  DesktopHash := CreatedShortcutId(DesktopLink);
+end;
+procedure CreatedStartLink;
+begin
+  NewStart := True;
+  StartHash := CreatedShortcutId(StartLink);
+#ifdef TestTag
+  if ExpandConstant('{param:ICMTestBusyShortcut|}')='6' then HeldStart := TFileStream.Create(StartLink,$0010);
+#endif
+end;
+
+function TrackedShortcut(const Task: String): Boolean;
+begin
+  Result := OwnedTask(Task) or ((Task='desktopicon') and DesktopPending)
+    or ((Task='startmenu') and StartPending);
+end;
+
+function CheckShortcut(const Link, Dir, Task: String; Selected: Boolean; var Expected: String): String;
+var Digest: String; Status: TShortcutStatus; Attempt: Integer;
 begin
   Result := '';
-  if not FileExists(Link) then exit;
+  if not FileExists(Link) then begin Expected := 'absent'; exit; end;
   { A manually created shortcut can use the same target and arguments. }
-  if Selected and not OwnedTask(Task) then begin Result := CustomMessage('Foreign'); exit; end;
+  if Selected and not TrackedShortcut(Task) then begin Result := CustomMessage('Foreign'); exit; end;
   { WScript.Shell may report an empty target for a locked shortcut. Only a
     readable shortcut can be classified as a replacement and left alone. }
-  if PlainFile(Link) and not CanAccessFile(Link,1,7) then Result := FileBusy(Link)
-  else if not IsOurShortcut(Link,Dir) then begin
+  for Attempt := 1 to 3 do begin
+    if Attempt>1 then Sleep(120);
+    Status := ShortcutStatus(Link,Dir,Expected,Digest);
+    if Status<>ShortcutUnknown then break;
+  end;
+  if Status=ShortcutUnknown then Result := FileBusy(Link)
+  else if Status=ShortcutForeign then begin
+    if not Selected then Expected := 'foreign';
     if Selected then Result := CustomMessage('Foreign');
-  end
-  else if not CanRemove(Link) then Result := FileBusy(Link);
+  end else begin
+    Expected := Digest;
+    if not CanRemove(Link) then Result := FileBusy(Link);
+  end;
+end;
+
+{ Called only after Inno has committed all files and registration. Adopt a
+  legacy link only if its preflight digest and standard properties agree. }
+procedure CommitShortcut(const Link, Dir, Task, Name, Expected: String);
+var Attempt: Integer; Digest: String; Status: TShortcutStatus;
+begin
+  if not WizardIsTaskSelected(Task) then begin
+    if TrackedShortcut(Task) and ValidFileDigest(Expected) and
+       (RemoveOwnedShortcut(Link,Dir,Expected)=RemovalBusy) then begin
+      { Keep the user's task choice off. A later repair, explicit selection
+        or uninstall must recheck the exact preflight bytes and properties. }
+      if RegWriteStringValue(HKCU,StateKey,Name,Expected) and
+         RegWriteStringValue(HKCU,StateKey,'Pending'+Name,Expected) then
+        Log('ICM shortcut pending removal: '+Link)
+      else Log('ICM could not record pending shortcut removal: '+Link);
+      if not WizardSilent then MsgBox(LocalText(
+        '未能移除快捷方式。请关闭占用它的程序后重新运行安装程序。 ',
+        'Could not remove the shortcut. Close the program using it and rerun setup. ')+Link,mbError,MB_OK);
+      exit;
+    end;
+    RegDeleteValue(HKCU,StateKey,'Pending'+Name);
+    RegDeleteValue(HKCU,StateKey,Name);
+    exit;
+  end;
+  RegDeleteValue(HKCU,StateKey,'Pending'+Name);
+  for Attempt := 1 to 3 do begin
+    if Attempt>1 then Sleep(120);
+    Status := ShortcutStatus(Link,Dir,Expected,Digest);
+    if Status=ShortcutForeign then break;
+    if (Status=ShortcutOurs) and RegWriteStringValue(HKCU,StateKey,Name,Digest) then exit;
+  end;
+  { Never treat an unverified replacement as a legacy shortcut. }
+  if ValidFileDigest(Expected) or (Copy(Expected,1,1)='@') then
+    RegWriteStringValue(HKCU,StateKey,Name,Expected)
+  else RegWriteStringValue(HKCU,StateKey,Name,'unverified');
+  Log('ICM could not record shortcut ownership: '+Link);
+  if not WizardSilent then MsgBox(LocalText(
+    '未能完成快捷方式验证。请关闭占用它的程序后重新运行安装程序。 ',
+    'Could not verify this shortcut. Close the program using it and rerun setup. ')+Link,mbError,MB_OK);
 end;
 #endif
 
@@ -304,10 +553,10 @@ begin
   if Result='' then
     Result := CheckRemoval(AddBackslash(Dir)+'Guide.html',OldGuideHash);
 #ifndef FileTest
-  if (Result='') and OwnedTask('desktopicon') and (Uninstalling or not WizardIsTaskSelected('desktopicon')) then
-    Result := CheckShortcut(DesktopLink,Dir,'desktopicon',False);
-  if (Result='') and OwnedTask('startmenu') and (Uninstalling or not WizardIsTaskSelected('startmenu')) then
-    Result := CheckShortcut(StartLink,Dir,'startmenu',False);
+  if (Result='') and TrackedShortcut('desktopicon') and (Uninstalling or not WizardIsTaskSelected('desktopicon')) then
+    Result := CheckShortcut(DesktopLink,Dir,'desktopicon',False,DesktopHash);
+  if (Result='') and TrackedShortcut('startmenu') and (Uninstalling or not WizardIsTaskSelected('startmenu')) then
+    Result := CheckShortcut(StartLink,Dir,'startmenu',False,StartHash);
 #endif
 end;
 
@@ -388,11 +637,23 @@ begin
   Result := '';
 end;
 
-function IsOurMenu(const Dir: String): Boolean;
-var Cmd: String;
+function MatchesMenuValue(const Value, Quoted, Suffix: String): Boolean;
 begin
-  Result := RegQueryStringValue(HKCU, MenuKey+'\command', '', Cmd) and
-    (CompareText(Cmd, '"'+AddBackslash(Dir)+'ICM.exe" --inspect "%1"')=0);
+  { Match the same path casing variations allowed by CheckLocation, but
+    never normalize a custom command argument or icon index. }
+  Result := (CompareText(Copy(Value,1,Length(Quoted)),Quoted)=0) and
+    (Copy(Value,Length(Quoted)+1,Length(Value))=Suffix);
+end;
+
+function IsOurMenu(const Dir: String): Boolean;
+var Title, Icon, Cmd, Quoted: String;
+begin
+  { Setup may run in a different language from the previous installation. }
+  Quoted := '"'+AddBackslash(Dir)+'ICM.exe"';
+  Result := RegQueryStringValue(HKCU,MenuKey,'',Title) and
+    ((Title='{#InspectEN}') or (Title='{#InspectZH}')) and
+    RegQueryStringValue(HKCU,MenuKey,'Icon',Icon) and MatchesMenuValue(Icon,Quoted,',0') and
+    RegQueryStringValue(HKCU,MenuKey+'\command','',Cmd) and MatchesMenuValue(Cmd,Quoted,' --inspect "%1"');
 end;
 
 procedure RemoveOurMenu(const Dir: String);
@@ -405,16 +666,29 @@ begin
   RegDeleteKeyIfEmpty(HKCU, MenuKey);
 end;
 
-procedure RemoveOwnedFile(const Dir, Name, Digest: String);
-var Path: String;
+function RemoveOwnedFile(const Dir, Name, Digest: String): TRemovalStatus;
+var Path: String; Attempt: Integer;
 begin
+  Result := RemovalDone;
   Path := AddBackslash(Dir)+Name;
-  if (Digest<>'') and FileExists(Path) and PlainFile(Path) then begin
-    if CompareText(GetSHA256OfFile(Path),Digest)=0 then begin
-      if not DeleteFile(Path) then Log('Unable to delete the installed file: '+Path);
-    end
-    else Log('Preserving modified file: '+Path);
+  if not ValidFileDigest(Digest) then exit;
+  for Attempt := 1 to 4 do begin
+    if Attempt>1 then Sleep(120);
+    if not FileExists(Path) then exit;
+    if not PlainFile(Path) then begin Result := RemovalForeign; exit; end;
+    try
+      if CompareText(GetSHA256OfFile(Path),Digest)<>0 then begin
+        Result := RemovalForeign;
+        Log('Preserving modified file: '+Path);
+        exit;
+      end;
+      if DeleteFile(Path) then exit;
+    except
+      Log('ICM file removal unavailable: '+GetExceptionMessage);
+    end;
   end;
+  Result := RemovalBusy;
+  Log('Unable to delete the installed file: '+Path);
 end;
 
 function StopSetup(const Reason: String): Boolean;
@@ -515,8 +789,8 @@ begin
   end;
 #ifndef FileTest
   Result := '';
-  if WizardIsTaskSelected('desktopicon') then Result := CheckShortcut(DesktopLink,Dir,'desktopicon',True);
-  if (Result='') and WizardIsTaskSelected('startmenu') then Result := CheckShortcut(StartLink,Dir,'startmenu',True);
+  if WizardIsTaskSelected('desktopicon') then Result := CheckShortcut(DesktopLink,Dir,'desktopicon',True,DesktopHash);
+  if (Result='') and WizardIsTaskSelected('startmenu') then Result := CheckShortcut(StartLink,Dir,'startmenu',True,StartHash);
   if Result<>'' then exit;
   if WizardIsTaskSelected('contextmenu') and RegKeyExists(HKCU, MenuKey) and
      (not OwnedTask('contextmenu') or not IsOurMenu(Dir)) then begin
@@ -617,8 +891,6 @@ begin
   NewCore := not FileExists(AddBackslash(InstallPath)+'ICM.exe');
   NewGuide := WizardIsComponentSelected('guide') and not FileExists(AddBackslash(InstallPath)+'Guide.html');
 #ifndef FileTest
-  NewDesktop := WizardIsTaskSelected('desktopicon') and not FileExists(DesktopLink);
-  NewStart := WizardIsTaskSelected('startmenu') and not FileExists(StartLink);
   NewVerb := WizardIsTaskSelected('contextmenu') and not RegKeyExists(HKCU,MenuKey);
 #endif
   Log('ICM selected components: '+WizardSelectedComponents(False)+' / tasks: '+WizardSelectedTasks(False));
@@ -630,12 +902,15 @@ procedure VerifyCore;
 begin
   if CompareText(GetSHA256OfFile(ExpandConstant('{app}\ICM.exe')),'{#ProgramHash}')<>0 then
     RaiseException(CustomMessage('CoreError'));
+  PriorProgram.VerifiedStamp := FileStamp(ExpandConstant('{app}\ICM.exe'));
 #ifdef TestTag
   { A controlled, post-preflight sharing violation in isolated tests only. }
   if (PreviousUninstaller<>'') and (ExpandConstant('{param:ICMLockAfterCore|}')<>'') then begin
     LateLock := TFileStream.Create(PreviousUninstaller,$0020);
     if ExpandConstant('{param:ICMLockAfterCore|}')='2' then
       LateCore := TFileStream.Create(ExpandConstant('{app}\ICM.exe'),$0020);
+    if ExpandConstant('{param:ICMLockAfterCore|}')='3' then
+      LateCore := TFileStream.Create(ExpandConstant('{app}\ICM.exe'),$0010);
     Log('ICM test lock acquired after core replacement');
   end;
 #endif
@@ -645,6 +920,7 @@ procedure VerifyGuide;
 begin
   if CompareText(GetSHA256OfFile(ExpandConstant('{app}\Guide.html')),'{#GuideHash}')<>0 then
     RaiseException(CustomMessage('CoreError'));
+  PriorGuide.VerifiedStamp := FileStamp(ExpandConstant('{app}\Guide.html'));
 end;
 
 procedure ReconcileOptions;
@@ -652,12 +928,25 @@ var Dir: String;
 begin
   Dir := ExpandConstant('{app}');
 #ifndef FileTest
-  if OwnedTask('desktopicon') and not WizardIsTaskSelected('desktopicon') and IsOurShortcut(DesktopLink,Dir) then DeleteFile(DesktopLink);
-  if OwnedTask('startmenu') and not WizardIsTaskSelected('startmenu') and IsOurShortcut(StartLink,Dir) then DeleteFile(StartLink);
+  CommitShortcut(DesktopLink,Dir,'desktopicon','DesktopSHA256',DesktopHash);
+  CommitShortcut(StartLink,Dir,'startmenu','StartSHA256',StartHash);
   if OwnedTask('contextmenu') and not WizardIsTaskSelected('contextmenu') then RemoveOurMenu(Dir);
 #endif
   if not WizardIsComponentSelected('guide') then begin
-    RemoveOwnedFile(Dir,'Guide.html',OldGuideHash);
+#ifdef TestTag
+    if ExpandConstant('{param:ICMGuideBusy|}')='1' then
+      LateGuide := TFileStream.Create(AddBackslash(Dir)+'Guide.html',$0020);
+#endif
+    if RemoveOwnedFile(Dir,'Guide.html',OldGuideHash)=RemovalBusy then begin
+      if WriteSetupValue('GuideSHA256',OldGuideHash) and
+         WriteSetupValue('PendingGuideSHA256',OldGuideHash) then
+        Log('ICM guide pending removal')
+      else Log('ICM could not record pending guide removal');
+      if not WizardSilent then MsgBox(LocalText(
+        '未能移除指南。请关闭占用它的程序后重新运行安装程序。',
+        'Could not remove the guide. Close the program using it and rerun setup.'),mbError,MB_OK);
+      exit;
+    end;
     { From this point an edited or separately added guide belongs to the user. }
 #ifdef FileTest
     DeleteIniEntry('State','GuideSHA256',AddBackslash(Dir)+'ICM.test.ini');
@@ -665,15 +954,26 @@ begin
     RegDeleteValue(HKCU,StateKey,'GuideSHA256');
 #endif
   end;
+#ifdef FileTest
+  DeleteIniEntry('State','PendingGuideSHA256',AddBackslash(Dir)+'ICM.test.ini');
+#else
+  RegDeleteValue(HKCU,StateKey,'PendingGuideSHA256');
+#endif
 end;
 
 procedure DeinitializeSetup;
 begin
+#ifdef TestTag
+#ifndef FileTest
+  if HeldDesktop<>nil then HeldDesktop.Free;
+  if HeldStart<>nil then HeldStart.Free;
+#endif
+#endif
   FinishUpdate;
   if Completed or not Installing or (InstallPath='') then exit;
   { Undo only newly created entries for which Inno cannot infer ownership. }
-  if NewDesktop and IsOurShortcut(DesktopLink,InstallPath) then DeleteFile(DesktopLink);
-  if NewStart and IsOurShortcut(StartLink,InstallPath) then DeleteFile(StartLink);
+  if NewDesktop then RemoveOwnedShortcut(DesktopLink,InstallPath,DesktopHash);
+  if NewStart then RemoveOwnedShortcut(StartLink,InstallPath,StartHash);
   if NewVerb then RemoveOurMenu(InstallPath);
   if NewGuide then RemoveOwnedFile(InstallPath,'Guide.html','{#GuideHash}');
   if NewCore then RemoveOwnedFile(InstallPath,'ICM.exe','{#ProgramHash}');
@@ -697,6 +997,19 @@ begin
     Abort;
   end;
 end;
+
+#ifndef FileTest
+procedure UninstallShortcut(const Link, Dir, Expected: String);
+var Reason: String;
+begin
+  if RemoveOwnedShortcut(Link,Dir,Expected)<>RemovalBusy then exit;
+  { Inno still permits an abort here. Preserve the application, ownership
+    record and uninstaller so the user can close the reader and retry. }
+  Reason := FileBusy(Link);
+  if not UninstallSilent then MsgBox(Reason,mbError,MB_OK);
+  Abort;
+end;
+#endif
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var Dir: String;
@@ -731,11 +1044,18 @@ begin
   end;
   if CurUninstallStep<>usUninstall then exit;
   Dir := ExpandConstant('{app}');
+#ifndef FileTest
+  if TrackedShortcut('desktopicon') then UninstallShortcut(DesktopLink,Dir,DesktopHash);
+  if TrackedShortcut('startmenu') then UninstallShortcut(StartLink,Dir,StartHash);
+#endif
   RemoveOwnedFile(Dir,'Guide.html',OldGuideHash);
   RemoveOwnedFile(Dir,'ICM.exe',OldCoreHash);
 #ifndef FileTest
-  if OwnedTask('desktopicon') and IsOurShortcut(DesktopLink,Dir) then DeleteFile(DesktopLink);
-  if OwnedTask('startmenu') and IsOurShortcut(StartLink,Dir) then DeleteFile(StartLink);
+  RegDeleteValue(HKCU,StateKey,'PendingGuideSHA256');
+  RegDeleteValue(HKCU,StateKey,'PendingDesktopSHA256');
+  RegDeleteValue(HKCU,StateKey,'PendingStartSHA256');
+  RegDeleteValue(HKCU,StateKey,'DesktopSHA256');
+  RegDeleteValue(HKCU,StateKey,'StartSHA256');
   if OwnedTask('contextmenu') then RemoveOurMenu(Dir);
   { These are the only values the installed application writes. Never delete
     the entire preferences tree, external dependencies or firewall policies. }

@@ -119,17 +119,56 @@ double elapsed(const auto& project) {
     return std::chrono::duration<double, std::micro>(end - start).count();
 }
 
-void measure(unsigned count) {
-    const auto before = snapshot<baseline::Connection>(count);
-    const auto after = snapshot<icm::Connection>(count);
-    struct Scenario { const char* name; bool groups; int sort; const wchar_t* search; };
+// Older releases sorted IP text lexically. Keep their existing benchmark
+// cases comparable and run the new cases only against numeric baselines.
+bool numericBaseline() {
+    std::vector<baseline::Connection> rows(2);
+    rows[0].local = L"192.0.2.10";
+    rows[1].local = L"192.0.2.2";
+    const auto view = previous(&baseline::project, rows, false, {}, 3);
+    return [](const auto& item) {
+        if constexpr (std::is_integral_v<std::decay_t<decltype(item)>>) return item == 1;
+        else return item.local == L"192.0.2.2";
+    }(view.rows.at(0));
+}
+
+enum class Local { Shared, Adapters, Unique };
+
+void localAddresses(auto& rows, Local pattern) {
+    constexpr unsigned scopes[]{2, 10, 22, 100};
+    for (std::size_t n = 0; n < rows.size(); ++n) {
+        auto& row = rows[n];
+        if (pattern == Local::Adapters) {
+            const auto id = std::to_wstring(scopes[(n / 32) % std::size(scopes)]);
+            row.local = row.v6 ? L"fe80::1%" + id : L"192.0.2." + id;
+        } else {
+            const auto i = row.localPort - 40000;
+            row.local = row.v6 ? L"2001:db8::" + std::to_wstring(i)
+                               : L"10.1." + std::to_wstring(i / 250) + L"." + std::to_wstring(i % 250 + 1);
+        }
+    }
+}
+
+void measure(unsigned count, bool numeric) {
+    auto before = snapshot<baseline::Connection>(count);
+    auto after = snapshot<icm::Connection>(count);
+    struct Scenario { const char* name; bool groups; int sort; const wchar_t* search; Local pattern{Local::Shared}; };
     const Scenario cases[] = {
         {"Connections", false, -1, L""}, {"Processes", true, -1, L""},
         {"Protocol", false, 2, L""}, {"State", false, 5, L""},
         {"Port", false, -1, L":443"}, {"Address", false, -1, L"203.0.113."},
-        {"NoMatch", false, -1, L"no-such-exe"}
+        {"NoMatch", false, -1, L"no-such-exe"}, {"Name", false, -1, L"Browser-20"},
+        {"PID", false, -1, L"2040"}, {"IPv6", false, -1, L"db8:1::"},
+        {"GroupMiss", true, -1, L"example"},
+        {"Local", false, 3, L""}, {"Remote", false, 4, L""},
+        {"Adapters", false, 3, L"", Local::Adapters}, {"Unique", false, 3, L"", Local::Unique}
     };
     for (const auto& s : cases) {
+        if (!numeric && (s.sort == 3 || s.sort == 4)) continue;
+        if (s.pattern != Local::Shared) {
+            localAddresses(before, s.pattern);
+            localAddresses(after, s.pattern);
+        }
         const std::wstring query = s.search;
         const auto old = [&] { return previous(&baseline::project, before, s.groups, query, s.sort); };
         const auto kind = s.groups ? icm::ViewKind::Groups : icm::ViewKind::Rows;
@@ -164,8 +203,10 @@ int main() try {
                 _MSC_VER, processes, warmups, samples);
     std::puts("project() only, microseconds. Ratio = old/new median.");
     std::puts(" Rows Page           Old p50    New p50    Old p95    New p95    Ratio");
-    measure(1000);
-    measure(10000);
+    const bool numeric = numericBaseline();
+    if (!numeric) std::puts("SKIP: baseline does not use numeric address sorting.");
+    measure(1000, numeric);
+    measure(10000, numeric);
     std::puts("PASS: ordered rows, process groups and counts match the baseline.");
     return 0;
 } catch (const std::exception& e) {

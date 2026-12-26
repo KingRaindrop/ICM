@@ -1,12 +1,16 @@
 @echo off
 setlocal DisableDelayedExpansion
-cd /d "%~dp0"
-set "OUT=build\portable"
-set "EXE=dist\ICM.exe"
-set "MODE="
+cd /d "%~dp0" || exit /b 1
+set "OUT=build\dev"
+set "EXE=build\dev\ICM.exe"
+set "MODE=/DICM_DEVELOPMENT"
 if /i "%~1"=="release" (
+  if not defined _ICM_BUILD_OWNER goto portableBuild
+  set "OUT=build\portable"
+  set "MODE="
   set "EXE=build\portable\ICM.exe"
 ) else if /i "%~1"=="installed" (
+  if not defined _ICM_BUILD_OWNER goto installedBuild
   set "OUT=build\installed"
   set "MODE=/DICM_INSTALLED"
   set "EXE=build\installed\ICM.exe"
@@ -19,10 +23,10 @@ if /i "%~1"=="release" (
   exit /b 1
 )
 if not exist "%OUT%" mkdir "%OUT%" || exit /b 1
-if not exist dist mkdir dist || exit /b 1
 rem Validate environment values as data, never as cmd or compiler arguments.
-powershell.exe -NoProfile -NonInteractive -Command ^
-  "$ErrorActionPreference='Stop'; $v=$env:ICM_VERSION; if(!$v){$v=(Get-Content -Raw -LiteralPath VERSION).Trim()};" ^
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^
+  "$ErrorActionPreference='Stop'; if($env:_ICM_BUILD_OWNER){. .\scripts\publication.ps1; Assert-ICMProjectLock};" ^
+  "$v=$env:ICM_VERSION; if(!$v){$v=(Get-Content -Raw -LiteralPath VERSION).Trim()};" ^
   "if($v -cnotmatch '\A(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\z' -or ([version]$v).Major -gt 65535 -or ([version]$v).Minor -gt 65535 -or ([version]$v).Build -gt 65535){throw 'Invalid VERSION. Expected X.Y.Z with each part in 0..65535.'};" ^
   "$tag=$env:ICM_TEST_TAG; if($tag -and $tag -cnotmatch '\A[a-zA-Z0-9]{1,64}\z'){throw 'Invalid ICM_TEST_TAG. Use 1-64 ASCII letters or digits.'};" ^
   "$q=[char]34; $defs=@(('#define ICM_VERSION_TEXT '+$q+$v+$q), ('#define ICM_VERSION_PARTS '+$v.Replace('.',',')+',0')); if($tag){$defs+=('#define ICM_TEST_TAG L'+$q+$tag+$q)};" ^
@@ -36,3 +40,11 @@ set "LIBS=user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib d2d1.lib dwri
 set "LIBS=%LIBS% delayimp.lib /DELAYLOAD:WindowsCodecs.dll /DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:FWPUCLNT.dll /DELAYLOAD:IPHLPAPI.DLL /DELAYLOAD:WS2_32.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:COMCTL32.dll"
 rc /nologo /I %OUT% /fo %OUT%\icm.res ICM.rc || exit /b 1
 cl %FLAGS% /MP src\*.cpp %OUT%\icm.res /Fe:%EXE% /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT %LIBS% || exit /b 1
+exit /b 0
+
+:portableBuild
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; . .\scripts\publication.ps1; Invoke-ICMProjectBuild release" || exit /b 1
+exit /b 0
+:installedBuild
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; . .\scripts\publication.ps1; Invoke-ICMProjectBuild installed" || exit /b 1
+exit /b 0

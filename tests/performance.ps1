@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Measure the released portable binary without changing preferences or network state.
+# Measure a portable or development build without changing preferences or network state.
 # Leave the live connections window open and untouched until the test exits.
 [CmdletBinding()]
 param(
@@ -17,8 +17,8 @@ if (!$Exe) {
 $file = Get-Item -LiteralPath $Exe -ErrorAction Stop
 $Exe = $file.FullName
 if ($file.Name -ine 'ICM.exe' -or $file.VersionInfo.ProductName -ne 'ICM' -or
-    ![Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($Exe)).Contains('ICM.Network.Tray.1.Portable')) {
-    throw 'Use the portable Windows x64 ICM.exe, not an installer or installed copy.'
+    [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($Exe)) -cnotmatch 'ICM\.Network\.Tray\.1\.(Portable|Development)\x00') {
+    throw 'Choose a portable or development Windows x64 ICM.exe.'
 }
 $preferences = Join-Path $file.DirectoryName 'ICM.settings.ini'
 if (Test-Path -LiteralPath $preferences) {
@@ -155,7 +155,7 @@ try {
     if (!$window) { throw 'No visible ICM window after 10 seconds. It may have been closed or minimized.' }
     $foreground = Measure-ICMPhase 'LiveConnections' @($tray, $window)
 } finally {
-    # --exit targets the portable singleton. Never issue it after losing our
+    # --exit targets this build channel. Never issue it after losing our
     # original process handle, and never terminate arbitrary PIDs.
     try {
         if ($tray -and !$tray.HasExited -and $tray.Path -ieq $Exe) {

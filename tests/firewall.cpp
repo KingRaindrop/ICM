@@ -70,6 +70,7 @@ struct ReadProbe final : INetFwRule {
 struct EnumProbe final : INetFwRules, IEnumVARIANT {
     enum Fault { None, NoEntries, NoIterator, NoRule, Denied, PartialEnd, WrongCount } fault{};
     INetFwRule* first;
+    INetFwRule* second{};
     ULONG refs{1}, calls{};
     explicit EnumProbe(INetFwRule* rule) : first(rule) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
@@ -96,10 +97,10 @@ struct EnumProbe final : INetFwRules, IEnumVARIANT {
     HRESULT STDMETHODCALLTYPE Next(ULONG count, VARIANT* item, ULONG* fetched) override {
         assert(count == 1 && fetched);
         *fetched = 0;
-        if (++calls == 1) {
+        if (++calls == 1 || (calls == 2 && second)) {
             item->vt = VT_DISPATCH;
-            item->pdispVal = first;
-            first->AddRef();
+            item->pdispVal = calls == 1 ? first : second;
+            item->pdispVal->AddRef();
             *fetched = 1;
             return S_OK;
         }
@@ -127,6 +128,54 @@ struct EnumProbe final : INetFwRules, IEnumVARIANT {
     HRESULT STDMETHODCALLTYPE Item(BSTR, INetFwRule**) override { return E_NOTIMPL; }
 };
 
+static void nameCollisions(const icm::Rule& requested) {
+    using namespace icm::detail;
+    auto owned = draftRule(requested);
+    EnumProbe single(owned.Get());
+    const auto original = readRules(&single).at(0);
+    assert(!original.readOnly());
+    const auto name = icm::ruleNamePrefix + original.id;
+    BSTR raw{};
+    assert(SUCCEEDED(owned->get_Description(&raw)) && raw);
+    const std::wstring description(raw);
+    SysFreeString(raw);
+    enum Kind { Copy, Inbound, Allow, Group, Description, NameCase, Distinct, Suffix };
+    for (auto kind : {Copy, Inbound, Allow, Group, Description, NameCase, Distinct, Suffix}) {
+        auto other = draftRule(requested);
+        auto set = [&](auto property, const std::wstring& text) {
+            BSTR value = SysAllocString(text.c_str());
+            assert(value && SUCCEEDED((other.Get()->*property)(value)));
+            SysFreeString(value);
+        };
+        set(&INetFwRule::put_Name, name);
+        set(&INetFwRule::put_Description, description);
+        switch (kind) {
+        case Copy: break;
+        case Inbound: assert(SUCCEEDED(other->put_Direction(NET_FW_RULE_DIR_IN))); break;
+        case Allow: assert(SUCCEEDED(other->put_Action(NET_FW_ACTION_ALLOW))); break;
+        case Group: set(&INetFwRule::put_Grouping, L"Other"); break;
+        case Description: set(&INetFwRule::put_Description, L"Changed"); break;
+        case NameCase: set(&INetFwRule::put_Name, L"icm BLOCK " + original.id); break;
+        case Distinct: set(&INetFwRule::put_Name, L"Other"); break;
+        case Suffix: set(&INetFwRule::put_Name, name + L"2"); break;
+        }
+        for (bool reverse : {false, true}) {
+            EnumProbe entries(reverse ? other.Get() : owned.Get());
+            entries.second = reverse ? owned.Get() : other.Get();
+            auto rows = readRules(&entries);
+            assert(entries.refs == 1 && entries.calls == 3);
+            assert(rows.size() == (kind == Copy ? 2u : 1u));
+            for (const auto& row : rows) {
+                const bool duplicate = kind != Distinct && kind != Suffix;
+                assert(row.id == original.id && row.duplicateId == duplicate && row.readOnly() == duplicate);
+                assert(matchesBlock(row, requested));
+            }
+        }
+        assert(readRules(&single).at(0) == original);
+    }
+    puts("PASS: raw rule name collisions, hidden rules and recovery in both enumeration orders");
+}
+
 static void incompleteRules(INetFwRule* program, const icm::Rule& requested) {
     using namespace icm::detail;
     EnumProbe entries(program);
@@ -153,6 +202,11 @@ static void incompleteRules(INetFwRule* program, const icm::Rule& requested) {
         probe.text = text;
         assert(!parseRule(&probe, name));
     }
+    probe.text = std::wstring_view(L"*\0bad", 5);
+    assert(!parseRule(&probe, name));
+    probe.text = L"";
+    auto unknown = parseRule(&probe, name);
+    assert(unknown && unknown->unsupportedScope && unknown->readOnly() && !matchesBlock(*unknown, requested));
     probe.substitute = "InterfaceTypes";
     probe.text = std::wstring_view(L"All\0Lan", 7);
     auto parsed = parseRule(&probe, name);
@@ -216,7 +270,8 @@ static bool roundTrip(const icm::Rule& original) {
         SysFreeString(raw);
         return false;
     }
-    // A renamed or modified draft must not be accepted as an ICM rule.
+    // A renamed draft loses ownership. A change to ICMP keeps ownership but
+    // has no supported port property and must be visible as read-only.
     if (parseRule(draft.Get(), L"ICM Block {00000000-0000-0000-0000-000000000000}")) return false;
     if (!original.protocol) {
         auto icmp = draftRule(original);
@@ -224,10 +279,72 @@ static bool roundTrip(const icm::Rule& original) {
         if (FAILED(icmp->get_Name(&id)) || !id) return false;
         const std::wstring icmpName(id);
         SysFreeString(id);
-        if (FAILED(icmp->put_Protocol(1)) || parseRule(icmp.Get(), icmpName)) return false;
+        if (FAILED(icmp->put_Protocol(1))) return false;
+        ReadProbe probe(icmp.Get());
+        probe.denied = "RemotePorts";
+        auto changed = parseRule(&probe, icmpName);
+        if (!changed || !changed->unsupportedScope || !changed->readOnly() ||
+            matchesBlock(*changed, original)) return false;
     }
     if (FAILED(draft->put_Direction(NET_FW_RULE_DIR_IN))) return false;
     return !parseRule(draft.Get(), name);
+}
+
+static void unsupportedTargets(const icm::Rule& requested) {
+    using namespace icm::detail;
+    auto draft = draftRule(requested);
+    EnumProbe entries(draft.Get());
+    const auto original = readRules(&entries).at(0);
+    assert(!original.readOnly() && matchesBlock(original, requested));
+    auto check = [&](bool enabled) {
+        auto rows = readRules(&entries);
+        assert(rows.size() == 1 && entries.refs == 1);
+        const auto& row = rows.front();
+        assert(row.id == original.id && row.enabled == enabled && row.path == original.path);
+        assert(row.readOnly() && row.customScope && row.unsupportedScope);
+        assert(row.address.empty() && !row.protocol && !row.port && !icm::validateRule(row).empty());
+        assert(!matchesBlock(row, requested) && !matchesBlock(row, {L"", row.path, L""}));
+    };
+    auto set = [&](auto property, const wchar_t* value) {
+        BSTR b = SysAllocString(value);
+        assert(b);
+        HRESULT hr = (draft.Get()->*property)(b);
+        SysFreeString(b);
+        assert(SUCCEEDED(hr));
+    };
+    set(&INetFwRule::put_RemotePorts, L"80,443");
+    check(true);
+    assert(SUCCEEDED(draft->put_Enabled(VARIANT_FALSE)));
+    check(false);
+    assert(SUCCEEDED(draft->put_Enabled(VARIANT_TRUE)));
+    set(&INetFwRule::put_RemotePorts, L"443");
+    assert(readRules(&entries).at(0) == original);
+    set(&INetFwRule::put_RemoteAddresses, L"192.0.2.17-192.0.2.22");
+    check(true);
+    set(&INetFwRule::put_RemoteAddresses, requested.address.c_str());
+    assert(readRules(&entries).at(0) == original);
+
+    const auto name = L"ICM Block " + original.id;
+    ReadProbe probe(draft.Get());
+    probe.substitute = "RemoteAddresses";
+    for (auto value : {L"192.0.2.0/24", L"192.0.2.17,192.0.2.18", L"2001:db8::1-2001:db8::2",
+                       L"2001:db8::/64", L"LocalSubnet"}) {
+        probe.text = value;
+        auto row = parseRule(&probe, name);
+        assert(row && row->readOnly() && row->unsupportedScope && !matchesBlock(*row, requested));
+    }
+    probe.substitute = "RemotePorts";
+    for (auto value : {L"80-90", L"80,81", L"*", L"RPC"}) {
+        probe.text = value;
+        auto row = parseRule(&probe, name);
+        assert(row && row->readOnly() && row->unsupportedScope && !matchesBlock(*row, requested));
+    }
+    probe.text = std::wstring_view(L"443\0,80", 7);
+    assert(!parseRule(&probe, name));
+    auto unsupportedOnly = original;
+    unsupportedOnly.unsupportedScope = true;
+    assert(unsupportedOnly.readOnly() && !matchesBlock(unsupportedOnly, requested));
+    assert(!matchesBlock(original, unsupportedOnly));
 }
 
 // Alter the scope of a detached draft, leaving the ICM id, marker, target
@@ -241,7 +358,9 @@ static void scopeChanges(const icm::Rule& requested) {
     SysFreeString(value);
     auto check = [&](bool custom) {
         auto parsed = parseRule(draft.Get(), name);
-        assert(parsed && parsed->customScope == custom);
+        assert(parsed && parsed->customScope == custom && !parsed->unsupportedScope);
+        assert(parsed->allPrograms() == (requested.path.empty() && !custom));
+        assert(parsed->readOnly() == custom);
         assert(matchesBlock(*parsed, requested) == !custom);
     };
     auto set = [&](auto property, const wchar_t* text) {
@@ -252,6 +371,12 @@ static void scopeChanges(const icm::Rule& requested) {
         assert(SUCCEEDED(hr));
     };
     check(false);
+    if (requested.path.empty()) {
+        set(&INetFwRule::put_ServiceName, L"Dnscache");
+        check(true);
+        set(&INetFwRule::put_ServiceName, L"");
+        check(false);
+    }
     assert(SUCCEEDED(draft->put_Profiles(NET_FW_PROFILE2_PRIVATE)));
     check(true);
     assert(SUCCEEDED(draft->put_Profiles(NET_FW_PROFILE2_ALL)));
@@ -286,9 +411,11 @@ static void extendedScopeChanges(const icm::Rule& requested) {
         SysFreeString(value);
         auto original = parseRule(draft.Get(), name);
         assert(original && !original->customScope && matchesBlock(*original, requested));
+        assert(original->allPrograms() == requested.path.empty());
         change(extended.Get());
         auto modified = parseRule(draft.Get(), name);
         assert(modified && modified->customScope && !matchesBlock(*modified, requested));
+        assert(modified->readOnly() && !modified->allPrograms());
         return true;
     };
     if (!check([](INetFwRule3* rule) {
@@ -359,8 +486,11 @@ int main(int argc, char** argv) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     try {
         const Rule program{L"", path, L""};
+        nameCollisions(program);
         incompleteRules(icm::detail::draftRule(program).Get(), program);
         readFailures(Rule{L"", path, addr, 443, 6});
+        unsupportedTargets(Rule{L"", path, addr, 443, 6});
+        puts("Read-only multi-port, address range and unsupported rule checks passed.");
         extendedScopeChanges(Rule{L"", L"", addr});
         for (const auto& original : {Rule{L"", path, addr, 443, 6},
                                      Rule{L"", path, L"2001:db8::2", 53, 17},
@@ -393,7 +523,8 @@ int main(int argc, char** argv) {
     }
     for (auto& rule : rules) {
         assert(rule.id.size() == 38);
-        assert(validateRule(rule).empty());
+        if (rule.unsupportedScope) assert(rule.readOnly() && rule.customScope && !validateRule(rule).empty());
+        else assert(validateRule(rule).empty());
     }
     printf("Read-only enumeration passed (%zu ICM rules).\n", rules.size());
 }

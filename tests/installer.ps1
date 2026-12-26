@@ -79,6 +79,10 @@ function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', 
         if ($LateFailure) { $flags += ' /ICMLockAfterCore=1' }
     } else {
         Assert-Check ($File -eq (Get-TestUninstaller)) 'Unverified uninstaller'
+        if ($Options) {
+            Assert-Check ($Options -in '/ICMTestBusyShortcut=4','/ICMTestBusyShortcut=5') 'Unexpected uninstall test'
+            $flags += " $Options"
+        }
     }
     $process = Start-Process -FilePath $File -ArgumentList $flags -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
     try { $code = $process.ExitCode } finally { $process.Dispose() }
@@ -312,7 +316,9 @@ function Test-UpgradeLifecycle {
         $original = @{}
         foreach ($file in @($exe,$guide,$remover,$journal)) { $original[$file] = (Get-FileHash -LiteralPath $file).Hash }
         $record = @{}
-        foreach ($field in @('Options','CoreSHA256','GuideSHA256')) { $record[$field] = Get-RegValue $setup $field }
+        foreach ($field in @('Options','CoreSHA256','GuideSHA256','DesktopSHA256','StartSHA256')) {
+            $record[$field] = Get-RegValue $setup $field
+        }
         foreach ($file in @($exe,$guide,$remover,$journal,$desktop,$programs)) {
             Assert-PlainPath $file
             $locked = [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
@@ -339,6 +345,7 @@ function Test-UpgradeLifecycle {
         # No /DIR, /TASKS or /COMPONENTS. Setup must recover all previous choices.
         Invoke-TestSetup $new.Path '02-upgrade'
         Assert-Installed $new.Version $true
+        Assert-LinkDigests
         $expected = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
         Write-Host "PASS  Upgrade $($old.Version) -> $($new.Version), saved choices and preferences"
 
@@ -447,8 +454,23 @@ function Test-CleanLifecycle {
         Assert-Shortcut $desktop $true
         Assert-Shortcut $programs $true
         Assert-Check (!(Test-Path -LiteralPath $context)) 'Merge unexpectedly created a menu'
-        Invoke-TestSetup $new.Path '08-reset-tasks' '/TASKS=startmenu'
+        Invoke-TestSetup $new.Path '08-reset-tasks' '/TASKS=startmenu /ICMTestBusyShortcut=1'
         Assert-Installed $new.Version $true -DefaultTasks
+        $retryLog = Get-Content -LiteralPath (Join-Path $root '08-reset-tasks.log') -Raw
+        Assert-Check ($retryLog -match 'ICM shortcut deletion failed:' -and
+            $retryLog -match 'ICM shortcut removed on retry:') 'Missing late shortcut contention and recovery'
+        Write-Host 'PASS  Desktop shortcut recovered from a sharing violation after preflight'
+        foreach ($mode in 2,3) {
+            Invoke-TestSetup $new.Path "08-add-link-$mode" '/MERGETASKS=desktopicon'
+            Assert-LinkDigests
+            Invoke-TestSetup $new.Path "08-lock-read-$mode" "/TASKS=startmenu /ICMTestBusyShortcut=$mode"
+            Assert-Installed $new.Version $true -DefaultTasks
+            $retryLog = Get-Content -LiteralPath (Join-Path $root "08-lock-read-$mode.log") -Raw
+            Assert-Check ($retryLog -match 'Shortcut ownership unavailable:' -and
+                $retryLog -match 'ICM shortcut removed on retry:' -and
+                ($mode -eq 2 -or $retryLog -match 'ICM shortcut deletion failed:')) "Missing retry after exclusive read lock ($mode)"
+        }
+        Write-Host 'PASS  First read and retry read recovered from exclusive shortcut locks'
         Write-Host 'PASS  Silent repair recovered selected tasks and guide, preserving explicit task overrides'
         $remover = Get-TestUninstaller
         $locked = [IO.File]::Open($remover,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
@@ -467,6 +489,246 @@ function Test-CleanLifecycle {
     } finally {
         Remove-FailedTestInstall '99-cleanup-default'
     }
+}
+
+function Assert-LinkDigests {
+    Assert-Check ((Get-RegValue $setup 'DesktopSHA256') -eq (Get-FileHash -LiteralPath $desktop).Hash -and
+        (Get-RegValue $setup 'StartSHA256') -eq (Get-FileHash -LiteralPath $programs).Hash) 'Missing shortcut identity'
+}
+
+function Test-EditedShortcuts {
+    $app = $defaultApp
+    $exe = Join-Path $app 'ICM.exe'
+    $edits = @{}
+    try {
+        Invoke-TestSetup $new.Path '13-add-links' '/TASKS=desktopicon,startmenu'
+        Assert-LinkDigests
+        # Damaged evidence must not be treated as an older installation.
+        foreach ($value in 'damaged',('0' * 64)) {
+            Set-ItemProperty -LiteralPath $setup -Name DesktopSHA256 -Value $value
+            Invoke-TestSetup $new.Path "13-digest-$($value.Length)" -Foreign
+        }
+        # Simulate a pre-digest installation and verify migration in place.
+        Remove-ItemProperty -LiteralPath $setup -Name DesktopSHA256,StartSHA256
+        Invoke-TestSetup $new.Path '13-legacy-links'
+        Assert-LinkDigests
+        foreach ($path in $desktop,$programs) {
+            Assert-PlainPath $path
+            Assert-Shortcut $path $true
+            $previous = (Get-FileHash -LiteralPath $path).Hash
+            $link = $shell.CreateShortcut($path)
+            try {
+                if ($path -eq $desktop) { $link.WorkingDirectory = $root }
+                else { $link.Description = "Edited $Tag"; $link.WindowStyle = 7 }
+                $link.Save()
+            } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+            $edits[$path] = (Get-FileHash -LiteralPath $path).Hash
+            Assert-Check ($edits[$path] -ne $previous) 'Shortcut fixture did not change'
+            Assert-Shortcut $path $true
+            if ($path -eq $desktop) {
+                Invoke-TestSetup $new.Path '13-keep-edited' -Foreign
+                Invoke-TestSetup $new.Path '13-deselect-edited' '/TASKS=startmenu'
+                Assert-Check ($null -eq (Get-RegValue $setup 'DesktopSHA256')) 'Deselected link retained ownership'
+            } else {
+                # With no digest, a nonstandard description/style still identifies a user edit.
+                Remove-ItemProperty -LiteralPath $setup -Name StartSHA256
+                Invoke-TestSetup $new.Path '13-keep-edited-legacy' -Foreign
+                Invoke-TestUninstall '13-remove-edited' {}
+            }
+            foreach ($item in $edits.Keys) {
+                Assert-Check ((Get-FileHash -LiteralPath $item).Hash -eq $edits[$item]) "Edited shortcut was not preserved: $item"
+            }
+        }
+        Write-Host 'PASS  Rejected changed digests and recovered standard legacy shortcuts'
+        Write-Host 'PASS  Repair, deselection and uninstall preserved custom shortcuts'
+    } finally {
+        Remove-FailedTestInstall '99-cleanup-edits'
+        foreach ($path in $edits.Keys) {
+            if (!(Test-Path -LiteralPath $path)) { continue }
+            Assert-PlainPath $path
+            if ((Get-FileHash -LiteralPath $path).Hash -eq $edits[$path]) { [IO.File]::Delete($path) }
+        }
+    }
+    Assert-TestAbsent
+}
+
+function Assert-PendingLink([string]$Name, [string]$Path, [string]$Stage, [string]$Failure) {
+    Assert-Shortcut $Path $true
+    $hash = (Get-FileHash -LiteralPath $Path).Hash
+    Assert-Check ((Get-RegValue $setup $Name) -eq $hash -and
+        (Get-RegValue $setup "Pending$Name") -eq $hash) "Missing verified pending digest for $Name"
+    $log = Get-Content -LiteralPath (Join-Path $root "$Stage.log") -Raw
+    Assert-Check (([regex]::Matches($log,$Failure)).Count -ge 4 -and
+        $log -match 'ICM shortcut pending removal:') "Did not exhaust removal retries in $Stage"
+}
+
+function Test-PendingShortcuts {
+    $app = $defaultApp
+    $exe = Join-Path $app 'ICM.exe'
+    $edited = $null
+    try {
+        Invoke-TestSetup $old.Path '14-legacy' '/TASKS=desktopicon,startmenu'
+        $original = (Get-FileHash -LiteralPath $desktop).Hash
+        Invoke-TestSetup $new.Path '14-locked-upgrade' '/TASKS=startmenu /ICMTestBusyShortcut=4'
+        Assert-PendingLink 'DesktopSHA256' $desktop '14-locked-upgrade' 'Shortcut ownership unavailable:'
+        Assert-Check ((Get-RegValue $setup 'Options') -ceq 'startmenu' -and
+            (Get-RegValue $uninstall 'Inno Setup: Selected Tasks') -ceq 'startmenu') 'Pending link changed selected tasks'
+        Invoke-TestSetup $new.Path '14-locked-repair' '/ICMTestBusyShortcut=5'
+        Assert-PendingLink 'DesktopSHA256' $desktop '14-locked-repair' 'ICM shortcut deletion failed:'
+        Set-ItemProperty -LiteralPath $setup -Name PendingDesktopSHA256 -Value ('0' * 64)
+        Invoke-TestSetup $new.Path '14-stale-marker' '/MERGETASKS=desktopicon' -Foreign
+        Set-ItemProperty -LiteralPath $setup -Name PendingDesktopSHA256 -Value (Get-RegValue $setup 'DesktopSHA256')
+        Invoke-TestSetup $new.Path '14-reselect' '/TASKS=desktopicon /ICMTestBusyShortcut=5'
+        Assert-Check ($null -eq (Get-RegValue $setup 'PendingDesktopSHA256') -and
+            (Get-RegValue $setup 'DesktopSHA256') -eq $original) 'Reselection did not recover the original shortcut'
+        Assert-PendingLink 'StartSHA256' $programs '14-reselect' 'ICM shortcut deletion failed:'
+        Invoke-TestSetup $new.Path '14-retry'
+        Assert-Shortcut $desktop $true
+        Assert-Shortcut $programs $false
+        Assert-Check ($null -eq (Get-RegValue $setup 'StartSHA256') -and
+            $null -eq (Get-RegValue $setup 'PendingStartSHA256')) 'Retry kept stale shortcut records'
+        Write-Host 'PASS  Persistent late locks survived upgrade and repair, then reselection and cleanup succeeded'
+
+        Invoke-TestSetup $new.Path '14-both' '/TASKS=desktopicon,startmenu'
+        Invoke-TestSetup $new.Path '14-both-locked' '/MERGETASKS=!desktopicon,!startmenu /ICMTestBusyShortcut=4'
+        Assert-PendingLink 'DesktopSHA256' $desktop '14-both-locked' 'Shortcut ownership unavailable:'
+        Assert-PendingLink 'StartSHA256' $programs '14-both-locked' 'Shortcut ownership unavailable:'
+        Assert-PlainPath $desktop
+        $link = $shell.CreateShortcut($desktop)
+        try { $link.Description = "Edited $Tag"; $link.Save() }
+        finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+        $edited = (Get-FileHash -LiteralPath $desktop).Hash
+        Assert-Check ($edited -ne $original) 'Pending shortcut fixture was not edited'
+        Invoke-TestSetup $new.Path '14-reselect-edited' '/MERGETASKS=desktopicon' -Foreign
+        Invoke-TestUninstall '14-uninstall' {
+            Assert-Shortcut $programs $false
+            Assert-Check ((Get-FileHash -LiteralPath $desktop).Hash -eq $edited) 'Uninstall deleted or rewrote an edited pending link'
+        }
+        Write-Host 'PASS  Uninstall retried the unchanged pending link and preserved the edited one'
+    } finally {
+        Remove-FailedTestInstall '99-cleanup-pending'
+        if ($edited -and (Test-Path -LiteralPath $desktop)) {
+            Assert-PlainPath $desktop
+            if ((Get-FileHash -LiteralPath $desktop).Hash -eq $edited) { [IO.File]::Delete($desktop) }
+        }
+    }
+    Assert-TestAbsent
+}
+
+function Test-LateShortcutLocks {
+    $app = $defaultApp
+    $exe = Join-Path $app 'ICM.exe'
+    $edited = ''
+    try {
+        Invoke-TestSetup $new.Path '16-create-busy' '/TASKS=desktopicon,startmenu /ICMTestBusyShortcut=6'
+        Assert-Shortcut $desktop $true
+        Assert-Shortcut $programs $true
+        $initial = Get-RegValue $setup 'DesktopSHA256'
+        Assert-Check ($initial -match '^@\d' -and
+            (Get-RegValue $setup 'StartSHA256') -eq (Get-FileHash -LiteralPath $programs).Hash) 'Missing provisional identity or early digest'
+        $log = Get-Content -LiteralPath (Join-Path $root '16-create-busy.log') -Raw
+        Assert-Check ([regex]::Matches($log,'Shortcut ownership unavailable:').Count -eq 6) 'Expected two persistent read locks during link registration'
+        Set-ItemProperty -LiteralPath $setup -Name DesktopSHA256 -Value ($initial+'0')
+        Invoke-TestSetup $new.Path '16-tampered-stamp' -Foreign
+        Set-ItemProperty -LiteralPath $setup -Name DesktopSHA256 -Value $initial
+        Invoke-TestSetup $new.Path '16-repair-busy'
+        Assert-LinkDigests
+        Write-Host 'PASS  New shortcut registration survived early and late read locks, then repair required matching evidence'
+        foreach ($kind in 4,5) {
+            $remover = Get-TestUninstaller
+            $hash = (Get-FileHash -LiteralPath $remover).Hash
+            Invoke-TestSetup $remover "16-remove-busy-$kind" "/ICMTestBusyShortcut=$kind" -Blocked
+            Assert-PlainPath $exe
+            Assert-LinkDigests
+            Assert-Check ((Get-FileHash -LiteralPath (Get-TestUninstaller)).Hash -eq $hash) 'Late lock altered the uninstaller'
+            Clear-ICMTestTemp $tempDir $hash
+        }
+        Invoke-TestUninstall '16-retry-remove' { Assert-TestAbsent }
+        Write-Host 'PASS  Uninstall late shortcut locks retained links, application and registration for retry'
+
+        Invoke-TestSetup $new.Path '16-new-edited' '/TASKS=desktopicon /ICMTestBusyShortcut=6'
+        Assert-PlainPath $desktop
+        $link = $shell.CreateShortcut($desktop)
+        try { $link.Description = "Edited $Tag"; $link.Save() }
+        finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+        $edited = (Get-FileHash -LiteralPath $desktop).Hash
+        Invoke-TestSetup $new.Path '16-refuse-edited' -Foreign
+        Invoke-TestUninstall '16-preserve-edited' {
+            Assert-Check ((Get-FileHash -LiteralPath $desktop).Hash -eq $edited) 'Adopted an edited shortcut after a registration lock'
+        }
+        Write-Host 'PASS  Late lock recovery preserved a modified link'
+    } finally {
+        Remove-FailedTestInstall '99-cleanup-late-lock'
+        if ($edited -and (Test-Path -LiteralPath $desktop)) {
+            Assert-PlainPath $desktop
+            if ((Get-FileHash -LiteralPath $desktop).Hash -eq $edited) { [IO.File]::Delete($desktop) }
+        }
+    }
+    Assert-TestAbsent
+}
+
+function Assert-Menu([string]$Title, [string]$Icon) {
+    Assert-Check ((Get-RegValue $context '') -ceq $Title -and (Get-RegValue $context 'Icon') -ceq $Icon -and
+        (Get-RegValue "$context\command" '') -ceq ('"{0}" --inspect "%1"' -f $exe)) 'Unexpected change to Explorer menu'
+}
+
+function Test-EditedMenus {
+    $app = $defaultApp
+    $exe = Join-Path $app 'ICM.exe'
+    $titles = @{
+        en = 'View network connections in ICM'
+        zh = -join [char[]](0x5728,32,73,67,77,32,0x4E2D,0x67E5,0x770B,0x7F51,0x7EDC,0x8FDE,0x63A5)
+    }
+    foreach ($lang in 'en','zh') {
+        $other = if ($lang -eq 'en') { 'zh' } else { 'en' }
+        foreach ($action in 'deselect','uninstall') {
+            $stage = "15-$lang-$action"
+            $title = $titles[$lang]
+            $icon = '"{0}",0' -f $exe
+            try {
+                Invoke-TestSetup $old.Path "$stage-install" "/LANG=$lang /TASKS=contextmenu"
+                Assert-Menu $title $icon
+                Invoke-TestSetup $new.Path "$stage-upgrade" "/LANG=$other"
+                Assert-Menu $title $icon
+                if ($action -eq 'deselect') {
+                    $sameDir = Join-Path (Split-Path -Parent $app) (Split-Path -Leaf $app).ToLowerInvariant()
+                    Assert-Check ($sameDir -ieq $app -and $sameDir -cne $app) 'Expected case-only path variation'
+                    Invoke-TestSetup $new.Path "$stage-case" ('/DIR="{0}" /TASKS=contextmenu' -f $sameDir)
+                    Assert-Menu $title $icon
+                }
+                if ($lang -eq 'en') {
+                    $title = "Edited $Tag"
+                    Set-Item -LiteralPath $context -Value $title
+                } else {
+                    $icon = '"{0}",1' -f $exe
+                    Set-ItemProperty -LiteralPath $context -Name Icon -Value $icon
+                }
+                Assert-Menu $title $icon
+                Invoke-TestSetup $new.Path "$stage-repair" -Foreign
+                Assert-Menu $title $icon
+                if ($action -eq 'deselect') {
+                    Invoke-TestSetup $new.Path "$stage-disable" '/MERGETASKS=!contextmenu'
+                    Assert-Menu $title $icon
+                }
+                Invoke-TestUninstall "$stage-remove" { Assert-Menu $title $icon }
+            } finally {
+                Remove-FailedTestInstall "99-cleanup-$stage"
+                # Only the exact two test keys, with no unrelated values or children.
+                if (Test-Path -LiteralPath $context) {
+                    Assert-Menu $title $icon
+                    foreach ($path in @("$context\command", $context)) {
+                        $count = if ($path -eq $context) { 2 } else { 1 }
+                        $key = Get-Item -LiteralPath $path
+                        try { $ours = !$key.SubKeyCount -and $key.ValueCount -eq $count }
+                        finally { $key.Dispose() }
+                        if ($ours) { Remove-Item -LiteralPath $path }
+                    }
+                }
+            }
+            Assert-TestAbsent
+        }
+    }
+    Write-Host 'PASS  Bilingual upgrade, repair, deselection and uninstall preserved custom menu titles and icons'
 }
 
 # Keep the collision check outside all cleanup scopes. Only use release.ps1's
@@ -501,6 +763,11 @@ try {
     # A failed upgrade, failed cleanup, or any collision skips the second run.
     Assert-TestAbsent
     Test-CleanLifecycle
+    Assert-TestAbsent
+    Test-EditedShortcuts
+    Test-PendingShortcuts
+    Test-EditedMenus
+    Test-LateShortcutLocks
     Write-Host "PASS  Installer tests. Logs in $root"
 } finally {
     $env:TEMP, $env:TMP = $prior

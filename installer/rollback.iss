@@ -2,7 +2,7 @@
   verified, same-directory copy for the duration of an in-place update. }
 type
   TPreviousFile = record
-    Path, Backup, PreviousHash, NewHash: String;
+    Path, Backup, PreviousHash, NewHash, VerifiedStamp: String;
   end;
   TPreviousValue = record
     Name, Previous, Updated: String;
@@ -12,7 +12,7 @@ var
   PriorProgram, PriorGuide: TPreviousFile;
   PriorState: array[0..4] of TPreviousValue;
 #ifdef TestTag
-  LateLock, LateCore: TFileStream;
+  LateLock, LateCore, LateGuide: TFileStream;
 #endif
 
 function CopyPrevious(Source, Target: String; FailIfExists: Boolean): Boolean;
@@ -104,7 +104,16 @@ var Current: String; Value: TPreviousValue;
 begin
   Result := False;
   Value := PriorState[Index];
-  if not PlainFile(Item.Path) or (CompareText(GetSHA256OfFile(Item.Path),Item.NewHash)<>0) then exit;
+  if not PlainFile(Item.Path) then exit;
+  try
+    if CompareText(GetSHA256OfFile(Item.Path),Item.NewHash)<>0 then exit;
+  except
+    { The post-copy callback verified the packaged bytes before the lock.
+      Register only that digest, and only for the same unchanged file.
+      Repair and removal still re-read the actual bytes after unlocking. }
+    if (Item.VerifiedStamp='') or (FileStamp(Item.Path)<>Item.VerifiedStamp) then exit;
+    Log('ICM retained post-copy identity during sharing violation: '+ExtractFileName(Item.Path));
+  end;
   if ReadSetupValue(Value.Name,Current) and (Current<>Value.Previous) and
      (Current<>Value.Updated) then exit;
   Result := WriteSetupValue(Value.Name,Item.NewHash) and ReadSetupValue(Value.Name,Current)
@@ -161,6 +170,7 @@ procedure FinishUpdate;
 begin
 #ifdef TestTag
   if LateLock<>nil then LateLock.Free;
+  if LateGuide<>nil then LateGuide.Free;
 #endif
   if not Installing or (InstalledDir='') then exit;
   if not Completed then RestoreState;

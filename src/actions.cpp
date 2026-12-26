@@ -73,6 +73,22 @@ wstring eventName(const wstring& guid, bool ready) {
     return (ready ? L"Local\\ICM.Pause.Ready." : L"Local\\ICM.Pause.Stop.") + guid;
 }
 
+wstring clockName(const wstring& guid) { return L"Local\\ICM.Pause.Clock." + guid; }
+
+// The helper owns a new page-file section for the duration of its wait. Never
+// write to an existing object. Timing is informational and cannot extend a pause.
+struct PauseClock {
+    Handle section{nullptr, CloseHandle};
+    ULONGLONG* view{};
+    explicit PauseClock(const wstring& name) {
+        section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                          0, sizeof(ULONGLONG), name.c_str()));
+        if (section && GetLastError() != ERROR_ALREADY_EXISTS)
+            view = static_cast<ULONGLONG*>(MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, sizeof(ULONGLONG)));
+    }
+    ~PauseClock() { if (view) UnmapViewOfFile(view); }
+};
+
 // No paths, program names or raw firewall expressions cross the UAC boundary.
 // A parsed tuple is only a hint for selecting a fresh row from the OS.
 wstring readConnection(wchar_t** args, Connection& result, bool processOnly) {
@@ -179,18 +195,20 @@ int removeConfirmed(const wstring& id, bool english) {
     if (!error.empty()) return report(error, readFailed);
     // Never let enumeration order choose between copies of the same ID,
     // even when the duplicate only exists in one of the two snapshots.
-    auto uniqueRule = [&](const std::vector<Rule>& snapshot) -> const Rule* {
-        const Rule* found = nullptr;
+    auto uniqueRule = [&](const std::vector<Rule>& snapshot, const Rule*& found) {
+        found = nullptr;
         for (const auto& item : snapshot) {
             if (item.id != id) continue;
-            if (found) return nullptr;
+            if (found || item.duplicateId)
+                return report(L"多个规则使用同一编号，无法解除。请在 Windows 防火墙中核对。",
+                    L"Multiple rules share this ID. Removal is unavailable. Check Windows Firewall.");
             found = &item;
         }
-        return found;
+        return found ? 0 : report(missing, changed);
     };
-    const auto* rule = uniqueRule(rules);
-    if (!rule) return report(missing, changed);
-    if (rule->customScope) return report(L"此规则有额外限制，请在 Windows 防火墙中检查。",
+    const Rule* rule{};
+    if (int code = uniqueRule(rules, rule)) return code;
+    if (rule->readOnly()) return report(L"此规则有额外限制，请在 Windows 防火墙中检查。",
         L"This rule has additional restrictions. Review it in Windows Firewall.");
     if (english) {
         wstring message = L"Remove this outbound firewall block?\n\nProgram    ";
@@ -200,14 +218,17 @@ int removeConfirmed(const wstring& id, bool english) {
         message += L"\nProtocol    ";
         message += rule->port ? (rule->protocol == 6 ? L"TCP " : L"UDP ") + to_wstring(rule->port)
                               : wstring(L"All protocols and ports");
+        message += rule->enabled ? L"\nStatus    Enabled" : L"\nStatus    Disabled";
         message += L"\nID    " + id + L"\n\nOther firewall rules remain in effect.";
         if (int code = confirmation(message, true)) return code;
     } else if (int code = confirmation(L"解除以下 Windows 防火墙出站拦截规则？\n\n" + ruleDetails(*rule)
-        + L"\n规则编号　" + id + L"\n\n删除后，该规则将不再阻止联网。其他防火墙规则仍然生效。")) return code;
+        + (rule->enabled ? L"\n规则状态　已启用" : L"\n规则状态　已停用")
+        + L"\n规则编号　" + id + L"\n\n删除后，其他防火墙规则仍然生效。")) return code;
     auto current = listRules(error);
     if (!error.empty()) return report(error, readFailed);
-    const auto* check = uniqueRule(current);
-    if (!check || *rule != *check) return report(missing, changed);
+    const Rule* check{};
+    if (int code = uniqueRule(current, check)) return code;
+    if (*rule != *check) return report(missing, changed);
     error = removeRule(id, rule);
     return error.empty() ? 0 : report(error, L"Could not remove the rule. Refresh the list and check Windows Firewall.");
 }
@@ -242,11 +263,14 @@ int pauseConfirmed(const Connection& c, wchar_t** args) {
     if (status != WAIT_TIMEOUT) return 2;
     wstring error;
     {
+        PauseClock clock(clockName(request.guid));
         PauseFilter filter;
         error = filter.start(c);
         if (error.empty()) {
+            const auto now = pauseClockMs();
+            if (clock.view && now) *clock.view = now + pauseDurationMs;
             if (!SetEvent(ready.get()) ||
-                WaitForMultipleObjects(3, signals, FALSE, 60000) == WAIT_FAILED)
+                WaitForMultipleObjects(3, signals, FALSE, pauseDurationMs) == WAIT_FAILED)
                 error = L"恢复通道异常，已提前结束临时阻断。";
         }
     } // Release WFP filters before displaying any error.
@@ -255,10 +279,23 @@ int pauseConfirmed(const Connection& c, wchar_t** args) {
 
 } // namespace
 
+ULONGLONG readPauseDeadline(const Job& job) {
+    if (job.clockName.empty()) return 0;
+    Handle section(OpenFileMappingW(FILE_MAP_READ, FALSE, job.clockName.c_str()), CloseHandle);
+    if (!section) return 0;
+    auto view = static_cast<const ULONGLONG*>(MapViewOfFile(section.get(), FILE_MAP_READ, 0, 0, sizeof(ULONGLONG)));
+    if (!view) return 0;
+    const auto deadline = *view;
+    UnmapViewOfFile(view);
+    const auto now = pauseClockMs();
+    return now && deadline <= now + pauseDurationMs ? deadline : 0;
+}
+
 wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& ruleId, Job& job) {
     if (job.process || job.stop || job.ready) return L"已有操作正在处理。";
     wstring args = L"--manage " + to_wstring(static_cast<unsigned>(op));
     Handle stop(nullptr, CloseHandle), ready(nullptr, CloseHandle);
+    wstring timing;
     if (op == Op::Remove) {
         if (!validGuid(ruleId)) return invalid;
         args += L" " + ruleId;
@@ -280,6 +317,7 @@ wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& rule
             if (!stop || GetLastError() == ERROR_ALREADY_EXISTS) return L"无法创建恢复通道。";
             ready.reset(CreateEventW(nullptr, TRUE, FALSE, eventName(key, true).c_str()));
             if (!ready || GetLastError() == ERROR_ALREADY_EXISTS) return L"无法创建确认通道。";
+            timing = clockName(key);
             args += L" " + to_wstring(GetCurrentProcessId()) + L" " + to_wstring(birth) + L" " + key;
         }
     }
@@ -303,7 +341,7 @@ wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& rule
         if (code == ERROR_CANCELLED) return L"已取消管理员授权。";
         return L"无法以管理员身份启动 ICM（" + to_wstring(code) + L"）。";
     }
-    job = {launch.hProcess, stop.release(), ready.release(), op, std::move(submitted)};
+    job = {launch.hProcess, stop.release(), ready.release(), op, std::move(submitted), std::move(timing)};
     return {};
 }
 

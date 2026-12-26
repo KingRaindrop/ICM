@@ -12,6 +12,8 @@
 #endif
 #ifdef ICM_INSTALLED
 #define ICM_CHANNEL L".Installed" ICM_SUFFIX
+#elif defined(ICM_DEVELOPMENT)
+#define ICM_CHANNEL L".Development" ICM_SUFFIX
 #else
 #define ICM_CHANNEL L".Portable" ICM_SUFFIX
 #endif
@@ -34,13 +36,17 @@ inline bool acceptWindowOpen(WPARAM request, WPARAM& previous) {
 inline constexpr auto version = L"" ICM_VERSION_TEXT;
 #ifdef ICM_INSTALLED
 inline constexpr auto edition = L"安装版";
+#elif defined(ICM_DEVELOPMENT)
+inline constexpr auto edition = L"开发版";
 #else
 inline constexpr auto edition = L"便携版";
 #endif
 
 bool validInspectPath(const std::wstring& path);
 // On the window hop a valid duplicate is acknowledged with an empty path.
-bool receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected = nullptr);
+// Only a fresh, validated host request may return openUnavailable on shutdown.
+LRESULT receiveInspect(WPARAM wp, LPARAM lp, std::wstring& path, HWND expected = nullptr,
+                       bool closing = false);
 int requestTrayExit();
 int runTray(bool startHidden, const std::wstring& inspect = {});
 }

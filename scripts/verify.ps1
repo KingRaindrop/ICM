@@ -19,7 +19,33 @@ $temp = Join-Path $root 'build\release-tmp'
 $oldTemp = $env:TEMP
 $oldTmp = $env:TMP
 
-function Assert-ReleasePE([string]$Path) {
+function Test-ICMArtifactRole([string]$Path, [switch]$Installer) {
+    # Check loader metadata and application channels without loading either
+    # image into the process. Keep enough overlap for a split marker.
+    $encoding = if ($Installer) { [Text.Encoding]::ASCII } else { [Text.Encoding]::Unicode }
+    $reader = [IO.StreamReader]::new($Path, $encoding, $false)
+    try {
+        $chunk = [char[]]::new(32768)
+        $tail = ''
+        $tray = $window = $false
+        while (($n = $reader.Read($chunk, 0, $chunk.Length)) -gt 0) {
+            $text = $tail + [string]::new($chunk, 0, $n)
+            if ($Installer) {
+                if ($text.Contains('Inno Setup Setup Data (')) { return $true }
+            } else {
+                if ($text -cmatch 'ICM\.Network\.(Tray|Window)\.1\.(Development|Installed|Portable\.Test)') {
+                    return $false
+                }
+                $tray = $tray -or $text.Contains("ICM.Network.Tray.1.Portable`0")
+                $window = $window -or $text.Contains("ICM.Network.Window.1.Portable`0")
+            }
+            $tail = $text.Substring([Math]::Max(0, $text.Length - 64))
+        }
+        return $tray -and $window
+    } finally { $reader.Dispose() }
+}
+
+function Assert-ReleasePE([string]$Path, [switch]$Installer) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
     try {
         if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Missing DOS header: $Path" }
@@ -44,6 +70,20 @@ function Assert-ReleasePE([string]$Path) {
         $info.FileVersion.TrimEnd() -notin @($Version, "$Version.0") -or
         "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)" -ne "$Version.0") {
         throw "Expected ICM $Version, got $($info.ProductName) $($info.ProductVersion), file $($info.FileVersion): $Path"
+    }
+    # Both files have the same version and product name. Check the Inno
+    # loader and the untagged portable channel independently of the manifest.
+    if ($Installer) {
+        if (([string]$info.CompanyName).TrimEnd() -cne 'ICM' -or
+            ([string]$info.OriginalFilename).TrimEnd() -ceq 'ICM.exe' -or
+            !(Test-ICMArtifactRole $Path -Installer)) {
+            throw "Expected the Inno Setup installer: $Path"
+        }
+    } else {
+        if ($info.OriginalFilename -cne 'ICM.exe' -or $info.InternalName -cne 'ICM' -or
+            !(Test-ICMArtifactRole $Path)) {
+            throw "Expected the portable application: $Path"
+        }
     }
     # Verification needs only the expected signer, never the signing key.
     if ($SignThumbprint) {
@@ -104,15 +144,16 @@ try {
         if ($actual -ne $hash) { throw "SHA-256 mismatch: $name" }
         $verified[$name] = $actual
     }
+    if ($verified['ICM.exe'] -eq $verified[$setup]) { throw 'Installer and application are identical' }
     Assert-ReleasePE (Join-Path $Directory 'ICM.exe')
-    Assert-ReleasePE (Join-Path $Directory $setup)
+    Assert-ReleasePE (Join-Path $Directory $setup) -Installer
     Assert-ICMReleaseLabel (Join-Path $Directory $setup)
     Assert-ICMReleaseLabel (Join-Path $Directory 'ICM.exe')
     Assert-PortableArchive (Join-Path $Directory $portable) $verified['ICM.exe']
     if ($SignThumbprint) {
         Write-Host 'PASS  Authenticode signer for portable EXE, identical ZIP copy and installer'
     }
-    Write-Host "PASS  ICM $Version x64, PE versions, portable archive contents and all three SHA-256 digests"
+    Write-Host "PASS  ICM $Version x64, PE versions and roles, portable archive contents and all three SHA-256 digests"
 } finally {
     $env:TEMP = $oldTemp
     $env:TMP = $oldTmp

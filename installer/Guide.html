@@ -179,7 +179,7 @@ footer {padding:14px 0 35px;font-size:14px;color:var(--muted);gap:10px}
           </dl>
           <aside><b>授权前再次核对</b>管理操作需要管理员权限。请在确认框中核对范围。新增持久规则不会额外执行“终止连接”。实际效果取决于 Windows 防火墙状态、组策略及网络环境。</aside>
           <h3>为什么有些按钮无法点击？</h3>
-          <p>UDP 只显示本地端点。IPv6 不支持单条连接强制终止。本机回环、已结束的会话或无法核验的进程也可能限制操作。按 <kbd>F5</kbd> 刷新后重新选择。</p>
+          <p>UDP 只显示本地端点。IPv6 不支持单条连接强制终止。本机回环、已结束的会话或无法核验的进程也可能限制操作。先按 <kbd>Esc</kbd> 关闭详情，再按 <kbd>F5</kbd> 刷新列表并重新选择。</p>
         </div>
         <div lang="en">
           <h2>Choose the scope of a block</h2>
@@ -192,7 +192,7 @@ footer {padding:14px 0 35px;font-size:14px;color:var(--muted);gap:10px}
           </dl>
           <aside><b>Check the scope before confirming</b>Management actions require administrator approval. Creating a persistent rule does not explicitly close the selected session. Enforcement depends on Windows Firewall, group policy and the network environment.</aside>
           <h3>Why are some actions unavailable?</h3>
-          <p>UDP lists local endpoints only. Ending an individual connection is unavailable for IPv6. Loopback traffic, expired sessions and unverified processes can also limit actions. Press <kbd>F5</kbd> and reselect the row.</p>
+          <p>UDP lists local endpoints only. Ending an individual connection is unavailable for IPv6. Loopback traffic, expired sessions and unverified processes can also limit actions. Press <kbd>Esc</kbd> to close the details, then press <kbd>F5</kbd> to refresh the list and select the row again.</p>
         </div>
       </section>
       <section id="rules">
@@ -200,24 +200,26 @@ footer {padding:14px 0 35px;font-size:14px;color:var(--muted);gap:10px}
           <h2>恢复通信或解除规则</h2>
           <p><strong>临时阻断</strong>　进入<strong>拦截规则</strong>，选中记录并点击<strong>立即恢复</strong>。也可等待 60 秒到期或完全退出 ICM。应用可能需要重连。</p>
           <p><strong>持久规则</strong>　进入<strong>拦截规则</strong>，选中规则后点击<strong>解除拦截</strong>。如果无法读取规则，点<strong>以管理员身份查看规则</strong>，找到对应条目后选择<strong>解除此规则…</strong>。核对目标后确认。</p>
+          <p><strong>只读规则</strong>　范围复杂或编号重复时，ICM 不提供解除按钮。在主窗口打开详情并点击<strong>复制规则名称</strong>，或在管理员查看器记下编号。在 Windows 防火墙的出站规则中查找对应条目，核对程序、地址和端口后再管理。</p>
         </div>
         <div lang="en">
           <h2>Restore traffic or remove a rule</h2>
           <p><strong>Temporary block.</strong> Open <strong>Rules (拦截规则)</strong>, select the record and choose <strong>Resume (立即恢复)</strong>. You can also wait 60 seconds or quit ICM. The app may need to reconnect.</p>
           <p><strong>Persistent rule.</strong> Select it under <strong>Rules</strong> and choose <strong>Remove block (解除拦截)</strong>. If access is denied, choose <strong>View rules as administrator (以管理员身份查看规则)</strong>, locate the matching rule, choose <strong>解除此规则…</strong> and confirm the scope.</p>
+          <p><strong>Read-only rules.</strong> For complex scopes or duplicate IDs, ICM hides the removal button. Choose <strong>Copy rule name (复制规则名称)</strong> in the main window or note the ID in the administrator viewer. Find the outbound rule in Windows Firewall and check its program, addresses and ports before making changes.</p>
         </div>
       </section>
       <section id="tray">
         <div lang="zh-CN">
           <h2>托盘与快捷键</h2>
           <p>要反馈问题，请打开<strong>设置 → 关于与反馈</strong>，点击<strong>复制反馈模板</strong>，补充复现步骤和实际结果后自行发送。模板仅含版本、缩放、明暗模式、刷新间隔和本次窗口的异常计数，不含连接、进程及文件路径。</p>
-          <p>最小化或关闭窗口会收起到托盘并停止轮询。点击托盘图标或重新打开 ICM 可查看最新连接。若有待确认的操作或临时阻断，必要进程会继续等待。要完全退出，右击托盘图标并选择<strong>退出</strong>。</p>
+          <p>最小化或关闭窗口会收起到托盘并停止轮询。点击托盘图标或重新打开 ICM 可返回窗口。若仍有待确认的操作或临时阻断，暂停刷新的列表会保留原快照。按 <kbd>F5</kbd> 更新一次，或点击<strong>继续刷新</strong>。要完全退出，右击托盘图标并选择<strong>退出</strong>。</p>
           <p>在<strong>设置</strong>中可切换明暗模式、主题色和刷新间隔。连接列表默认每 2 秒更新一次。ICM 不上传或保存连接列表，也不抓取通信内容。</p>
         </div>
         <div lang="en">
           <h2>Tray and keyboard shortcuts</h2>
           <p>To report an issue, open <strong>Settings → About and feedback (关于与反馈)</strong> and select <strong>Copy feedback template (复制反馈模板)</strong>. Add your steps and results before sharing. The template contains the build, display and refresh settings, and error counts for this window. ICM sends nothing automatically.</p>
-          <p>Minimizing or closing the window sends ICM to the tray and stops polling. Click its tray icon or reopen ICM to refresh the list. Pending approvals and temporary blocks keep the required processes active. To quit, right-click the tray icon and select <strong>Exit (退出)</strong>.</p>
+          <p>Minimizing or closing the window sends ICM to the tray and stops polling. Click its tray icon or reopen ICM to return. If an approval or temporary block is still active, a paused list keeps its previous snapshot. Press <kbd>F5</kbd> to refresh once or choose <strong>Resume refresh (继续刷新)</strong>. To quit, right-click the tray icon and select <strong>Exit (退出)</strong>.</p>
           <p>Choose light or dark mode, an accent color and the refresh interval under <strong>Settings (设置)</strong>. Connections refresh every two seconds by default. ICM does not upload or save the connection list or capture traffic contents.</p>
         </div>
         <dl class="keys">

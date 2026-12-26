@@ -6,6 +6,11 @@
 
 namespace icm {
 namespace {
+struct Clip {
+    decltype(Window::g)& canvas;
+    Clip(decltype(Window::g)& g,Box bounds):canvas(g){canvas.clip(bounds);}
+    ~Clip(){canvas.unclip();}
+};
 constexpr const wchar_t* pages[]={L"实时连接",L"应用进程",L"拦截规则",L"设置"};
 constexpr const wchar_t* symbols[]={glyph::link,glyph::apps,glyph::shield,glyph::settings};
 constexpr float outline=1.0f;
@@ -21,7 +26,7 @@ int Window::count() const {
 int Window::temporary(const Connection& c) const {
     for(size_t i=0;i<tasks.size();++i) {
         const auto& j=tasks[i];
-        if(j.job.op==Op::Pause && j.since && j.job.connection.sameEndpoint(c)) return int(i);
+        if(j.job.op==Op::Pause && j.active && j.job.connection.sameEndpoint(c)) return int(i);
     }
     return -1;
 }
@@ -142,15 +147,16 @@ void Window::filters(float y){
     if(editing) g.border(field,20,t.primary,1.6f);
     g.icon(glyph::search,box(x+27,fy,23,40),17,t.muted);
     editBox=box(x+58,fy+8,searchWidth-81,24);
-    if(query.empty()&&!editing) {
+    if(query.empty()&&!editing&&!pendingEdit) {
         g.text(page==Connections?L"搜索进程、PID、IP 或端口":L"搜索进程、PID 或路径",
                box(editBox.left,fy,searchWidth-55,40),14,t.muted);
     }
     region(Search,field);
-    if(!query.empty()) button(Clear,box(field.right-36,fy+3,34,34),glyph::close,L"",4);
+    if(!query.empty() || pendingEdit) button(Clear,box(field.right-36,fy+3,34,34),glyph::close,L"",4);
     if(page==Connections) {
         const wchar_t* labels[]={L"全部",L"已连接",L"TCP",L"UDP",L"监听"};
         const float widths[]={62,77,58,58,60};
+        const auto start=hits.size();
         for(int i=4;i>=0;--i){
             float size=widths[i]+(filter==i?16:0);
             Box r=box(right-size,fy+3,size,34);
@@ -166,6 +172,8 @@ void Window::filters(float y){
             g.text(labels[i],r,14,filter==i?t.onSelected:t.muted,Center,true);
             right-=size+7;
         }
+        // The layout is measured from the right, keyboard traversal from the left.
+        std::reverse(hits.begin()+start,hits.end());
     }else{
         g.text(L"按端点总数排序",box(right-160,fy,154,40),13,t.muted,Right);
     }
@@ -243,14 +251,27 @@ void Window::row(int pos,Box r,bool recordHit){
             g.text(c.name(),box(x+21,r.top,cols[1]-13,height(r)),14,t.text,Left,true);
             g.text(remoteText(c),cell(1),14,t.text);
             g.text(L"临时阻断",cell(2),14,t.muted);
-            auto secs=std::max(0,60-int((GetTickCount64()-job.since)/1000));
-            badge(rr,job.since?to_wstring(secs)+L" 秒":L"等待确认",t.warn,t.warnBg);
+            wstring status=job.active?L"计时不可用":L"等待确认";
+            if(job.active && job.deadline){
+                const auto now=pauseClockMs();
+                if(now && job.deadline>now){
+                    const auto seconds=(job.deadline-now+999)/1000;
+                    status=to_wstring(seconds)+L" 秒";
+                    // Coalesce all visible jobs onto the first running row's
+                    // next second boundary. No timer for empty or hidden pages.
+                    if(!detail && !hidden && !nextCountdown)
+                        nextCountdown=job.deadline-(seconds-1)*1000;
+                }else if(now)status=L"即将解除";
+            }
+            badge(rr,status,t.warn,t.warnBg);
         }else{
             const auto& rule=rules[pos-tasks.size()];
-            g.text(rule.path.empty()?L"所有应用":fileName(rule.path),box(x+21,r.top,cols[1]-15,height(r)),14,t.text,Left,true);
-            g.text(rule.address.empty()?L"所有远程地址":rule.address,cell(1),14,t.text);
-            g.text(rule.port?(rule.protocol==6?L"TCP ":L"UDP ")+to_wstring(rule.port):L"全部端口",cell(2),14,t.muted);
-            if(rule.customScope)badge(rr,rule.enabled?L"启用·只读":L"停用·只读",t.warn,t.warnBg);
+            g.text(rule.path.empty()?(rule.unsupportedScope?L"自定义规则":
+                   rule.allPrograms()?L"所有应用":L"未指定路径"):fileName(rule.path),
+                   box(x+21,r.top,cols[1]-15,height(r)),14,t.text,Left,true);
+            g.text(rule.unsupportedScope?L"请在防火墙中查看":rule.address.empty()?L"所有远程地址":rule.address,cell(1),14,t.text);
+            g.text(rule.unsupportedScope?L"自定义范围":rule.port?(rule.protocol==6?L"TCP ":L"UDP ")+to_wstring(rule.port):L"全部端口",cell(2),14,t.muted);
+            if(rule.readOnly())badge(rr,rule.enabled?L"启用·只读":L"停用·只读",t.warn,t.warnBg);
             else badge(rr,rule.enabled?L"已启用":L"已停用",rule.enabled?t.red:t.muted,rule.enabled?t.redBg:t.field);
         }
     }
@@ -293,10 +314,12 @@ void Window::table(float y){
     if(page==Rules && !error.empty()) button(FetchRules,box(x+span-236,h<630?53.f:64.f,228,36),glyph::shield,L"以管理员身份查看规则",2);
     if(!count()){
         auto center=y+avail/2;
-        bool failed=!error.empty();
-        const auto name=failed?(page==Rules?L"规则读取失败":L"连接读取失败"):
+        const bool retry=projectionFailed && page!=Rules;
+        const bool failed=!error.empty();
+        const auto name=retry?L"列表生成失败":failed?(page==Rules?L"规则读取失败":L"连接读取失败"):
             page==Rules?L"暂无拦截规则":L"没有匹配的结果";
-        auto description=failed?error:page==Rules?wstring(L"打开一条连接的详情，选择要阻止的目标或程序。"):
+        auto description=retry?L"内存不足，请更换筛选条件或按 F5 重试。":
+                    failed?error:page==Rules?wstring(L"打开一条连接的详情，选择要阻止的目标或程序。"):
                     wstring(L"请更换搜索内容或筛选条件。");
         g.icon(page==Rules?glyph::shield:glyph::search,box(x,center-60,span,40),31,t.primary);
         g.text(name,box(x,center-11,span,27),17,t.text,Center,true);
@@ -335,11 +358,26 @@ void Window::paintTotals(float foot,int n){
 // The live table's geometry and interactivity are identical to the last full
 // frame. Redraw a small band, including its dividers, on the retained target.
 // Ordinary WM_PAINT (including resize, DPI and target loss) always paints all.
-void Window::patchTable(const std::vector<int>& changed,bool cards,bool footer){
+void Window::patchTable(std::span<const int> changed,bool cards,bool footer){
+    // The model may already point at different rows than the visible frame.
+    if(g.beginUpdate()){
+        try{
+            drawPatch(changed,cards,footer);
+            if(g.end())return;
+        }catch(const std::bad_alloc&){
+            // Scoped clips have unwound. Finish the draw but never reuse it.
+            g.end();
+            g.release();
+        }
+    }
+    ++paintFailures;
+    resetInput();
+    invalidate();
+}
+
+void Window::drawPatch(std::span<const int> changed,bool cards,bool footer){
     const int n=std::min(capacity,count()-offset);
     const float foot=h-72;
-    // The model may already point at different rows than the visible frame.
-    if(!g.beginUpdate()){++paintFailures;resetInput();invalidate();return;}
     if(cards && page==Connections && h>=576){
         const float sy=h<630?67.f:84.f,sh=h<680?82.f:98.f;
         g.rect(box(x-2,sy-2,span+4,sh+4),t.bg);
@@ -356,7 +394,7 @@ void Window::patchTable(const std::vector<int>& changed,bool cards,bool footer){
         // Leave the header and footer untouched, including fractional edges.
         const float start=std::max(std::ceil(y*scale)/scale,y+*first*rh-2);
         const float end=std::min(std::floor(foot*scale)/scale,y+(*last+1)*rh+2);
-        g.clip({x+4,start,x+span-4,end});
+        Clip rows(g,{x+4,start,x+span-4,end});
         g.rect(box(x,y-5,span,foot-y+10),t.surface);
         const int from=std::max(0,*first-1),until=std::min(n,*last+2);
         for(int i=from;i<until;++i){
@@ -370,17 +408,14 @@ void Window::patchTable(const std::vector<int>& changed,bool cards,bool footer){
         const int selectedRow=focus-Row;
         if(selectedRow>=from && selectedRow<until)
             g.border(rowBounds(x,y+selectedRow*rh,span,rh,scale),9,t.primary,2);
-        g.unclip();
     }
     if(footer){
         // The PID chip and paging controls are outside the two text areas.
         const float left=processFilter.pid && page==Connections?x+span-245:x+20;
-        g.clip({left,foot+7,x+span-110,foot+45});
+        Clip totals(g,{left,foot+7,x+span-110,foot+45});
         g.rect(box(x,foot,span,52),t.surface);
         paintTotals(foot,n);
-        g.unclip();
     }
-    if(!g.end()){++paintFailures;resetInput();invalidate();}
 }
 
 void Window::options(){
@@ -497,13 +532,23 @@ void Window::dialog(){
     };
     g.line(left,y+69,right,y+69,t.divider);
     if(rule){
-        info(80,L"程序路径",selected.path.empty()?L"所有程序":selected.path,selected.path.empty()?0:ClipPath);
-        info(115,L"远程地址",selected.address.empty()?L"所有地址":selected.address,selected.address.empty()?0:ClipAddress);
-        info(150,L"协议端口",selected.port?(selected.protocol==6?L"TCP ":L"UDP ")+to_wstring(selected.port):L"所有协议和端口");
+        info(80,L"程序路径",selected.path.empty()?(selected.unsupportedScope?L"无法确认":
+             selected.allPrograms()?L"所有程序":L"未指定路径，规则含其他限制"):selected.path,selected.path.empty()?0:ClipPath);
+        if(selected.unsupportedScope){
+            info(115,L"规则范围",L"自定义范围，ICM 无法完整显示");
+            info(150,L"规则编号",selected.id);
+        }else{
+            info(115,L"远程地址",selected.address.empty()?L"所有地址":selected.address,selected.address.empty()?0:ClipAddress);
+            info(150,L"协议端口",selected.port?(selected.protocol==6?L"TCP ":L"UDP ")+to_wstring(selected.port):L"所有协议和端口");
+        }
         info(185,L"规则状态",selected.enabled?L"已启用":L"已停用");
-        g.text(selected.customScope?L"此规则有额外限制，请在 Windows 防火墙中查看和管理。":
+        g.text(selected.duplicateId?L"多条规则使用同一编号。此项只读，请在 Windows 防火墙中核对。":
+               selected.readOnly()?L"此规则为只读，请在 Windows 防火墙中按名称查找并管理。":
+               loading || rulesDirty?L"正在更新规则，请关闭详情后重新核对。":
                L"持久规则保存在 Windows 防火墙中，退出 ICM 后依然保留。",box(left,y+220,520,35),13,t.muted);
-        button(DeleteRule,box(right-142,y+267,142,40),glyph::remove,L"解除拦截",3,!selected.customScope);
+        if(selected.readOnly())
+            button(ClipRuleName,box(right-163,y+267,163,40),glyph::copy,L"复制规则名称",2,!selected.id.empty());
+        else button(DeleteRule,box(right-142,y+267,142,40),glyph::remove,L"解除拦截",3,!loading && !rulesDirty);
         return;
     }
     info(77,L"程序路径",c.path().empty()?L"无法读取路径":c.path(),c.path().empty()?0:ClipPath);
@@ -544,11 +589,23 @@ void Window::dialog(){
 
 bool Window::render(){
     hits.clear();
+    nextCountdown=0;
     bool compact=w<1040;
     rail=compact?86.f:180.f;
     x=rail+(compact?7.f:17.f);
     span=w-x-(compact?14.f:24.f);
     if(!g.begin(t.bg))return false;
+    try{
+        drawFrame();
+        return true;
+    }catch(const std::bad_alloc&){
+        g.end();
+        g.release();
+        hits.clear();
+        return false;
+    }
+}
+void Window::drawFrame(){
     navigation();
     top();
     if(page==Settings) options();
@@ -586,6 +643,5 @@ bool Window::render(){
     if(focus){
         for(const auto& item:hits)if(item.id==focus && width(item.region)<w)g.border(item.region,9,t.primary,2);
     }
-    return true;
 }
 } // namespace icm
