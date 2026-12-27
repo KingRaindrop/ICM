@@ -123,7 +123,7 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 本版使用 **ICM Software 自签名证书**，Windows 可能显示警告或阻止运行。请先[核对摘要和签名](docs/installer.md#校验下载文件)，不要将证书导入受信任的根证书库。
 
-[安装、升级与卸载](docs/installer.md) · [更新日志](CHANGELOG.md) · [1.0.11 发行验证与 SHA-256](docs/validation-1.0.11.md)
+[下载 1.0.12](https://github.com/KingRaindrop/ICM/releases/tag/v1.0.12) · [安装、升级与卸载](docs/installer.md) · [更新日志](CHANGELOG.md) · [发行验证与 SHA-256](docs/validation-1.0.12.md)
 
 ## English
 
@@ -143,15 +143,16 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 **Requirements** — Windows 10 version 1709 or later, x64. The app interface is in Simplified Chinese. The installer and offline guide also support English. Viewing connections works as a standard user. Management actions request elevation when needed.
 
-**Before installing** — Exit ICM from the tray before upgrading. Windows may warn about the self-signed ICM Software certificate. Check the [SHA-256 hashes](docs/validation-1.0.11.md) and [signer fingerprint](docs/installer.md#校验下载文件). Do not add the certificate to your trusted roots.
+**Before installing** — Exit ICM from the tray before upgrading. Windows may warn about the self-signed ICM Software certificate. Check the [SHA-256 hashes for 1.0.12](docs/validation-1.0.12.md) and [signer fingerprint](docs/installer.md#校验下载文件). Do not add the certificate to your trusted roots.
 
 ## 性能与稳定性
 
 <details>
 <summary><strong>查看版本对照与长期运行记录</strong></summary>
 
-1.0.11 在大列表筛选时按命中数量分配索引，同一张网络表中相邻的相同本地地址可以复用转换结果。读取不同网络表时会重新核对进程身份，避免将旧连接归到复用同一 PID 的新进程。管理操作仍会复核目标连接。
+1.0.12 扫描大型连接表时会预估后续表的行数，减少数组反复扩容。按进程筛选时只为匹配的进程预留分组空间。读取不同网络表时仍会重新核对进程身份，避免将旧连接归到复用同一 PID 的新进程。
 
+- [1.0.12 发行验证](docs/validation-1.0.12.md)列出发行文件及校验结果。[开发阶段的扫描与绘制记录](docs/validation-1.0.11-fifteen.md#扫描交互与绘制)包含大表分配峰值和离线交互压力测试。
 - [1.0.11 发行验证](docs/validation-1.0.11.md)汇总了安装、签名及文件校验结果。[开发阶段的性能对照](docs/validation-twenty-four-fixes.md#性能对照)列出了内存占用和合成快照耗时。
 - [1.0.10 稳定性和性能复查](docs/validation-1.0.10-resilience.md)记录了网络采样、托盘通信、绘制和资源占用的对照结果。
 - [1.0.4 与 1.0.5 前台性能对照](docs/performance-1.0.5.md)分别列出大列表基准和真实系统采样，便于区分列表处理耗时与整机 CPU 占用。
@@ -162,13 +163,13 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 ## 开发与验证
 
-1.0.11 的变更和测试范围见[更新日志](CHANGELOG.md)和[发行验证](docs/validation-1.0.11.md)。当前源码构建的开发版、预览版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
+1.0.12 的变更和测试范围见[更新日志](CHANGELOG.md)和[发行验证](docs/validation-1.0.12.md)。开发版、预览版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
 
 需要 Visual Studio 2022 Build Tools 的 MSVC x64 工具链及 Windows SDK。使用 `C++20`、Win32、Direct2D 和 DirectWrite，静态链接 `C++` 运行库。资源图标已包含。打包另需 Inno Setup 7 x64。自签名构建与验签请使用 PowerShell 7.4 或更高版本，详见[开发者构建](docs/installer.md#开发者构建)。日常运行无需安装额外运行库。
 
 `release.cmd` 优先使用 PowerShell 7，找不到 `pwsh.exe` 时回退到 Windows PowerShell 5.1。所选环境需允许执行项目脚本。若提示脚本被阻止，可用 `Get-ExecutionPolicy -List` 查看限制。发行入口不会更改执行策略。
 
-当前开发版的验证记录按轮次分为[首轮 20 项](docs/validation-twenty-fixes.md)、[后续 18 项](docs/validation-eighteen-fixes.md)和[本轮 15 项](docs/validation-1.0.11-fifteen.md)。本轮重点覆盖搜索和规则刷新、安装中断恢复、托盘通知、打包时的并发写入和大表扫描。
+1.0.12 开发阶段的验证记录按轮次分为[首轮 20 项](docs/validation-twenty-fixes.md)、[第二轮 18 项](docs/validation-eighteen-fixes.md)和[第三轮 15 项](docs/validation-1.0.11-fifteen.md)，覆盖搜索和规则刷新、安装中断恢复、托盘通知、打包时的并发写入和大表扫描。
 
 打包完成后，只清理上一份完整清单中版本有效且摘要仍相符的旧版安装包和便携 ZIP。清单缺失或无法核验时保留旧包。
 
@@ -180,7 +181,7 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 | `.\release.cmd` | 构建未签名的安装版和便携版并校验，版本号来自 `VERSION`。输出目录默认为 `dist`，检测到低完整性标签时改用当前账户的「下载 → ICM」。 |
 | `.\release.cmd -Bootstrap` | 缺少 Inno Setup 7 时，下载并核对固定版本工具链。 |
 | `.\release.cmd -WizardTest -FileTest` | 运行中英文原生界面、文件安装与卸载测试，再打包。 |
-| `.\release.cmd -Test` | 在当前用户环境实际创建随机标识的测试注册表项、快捷方式、右键命令，验证升级和卸载。 |
+| `.\release.cmd -Test` | 在当前用户环境创建带随机标识的测试注册表项、快捷方式和右键命令，验证升级和卸载。测试期间桌面可能反复刷新。 |
 | `.\release.cmd -StageOnly -HistoryTest` | 使用本地 Git 中的 1.0.5 源码构建旧安装器，验证历史升级、修复与卸载。测试使用随机标识，正式发行目录保持不变。 |
 | `.\build.cmd` | 开发用便携版输出到 `build\dev\ICM.exe`。重新编译前先从托盘退出运行中的开发版。 |
 | `pwsh -NoProfile -File .\tests\development.ps1` | 在独立副本执行默认构建，核对开发版通道和已有发行文件。成功后清理本次副本，失败时保留现场。 |
