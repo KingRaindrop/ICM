@@ -104,6 +104,66 @@ function Test-PreviousPackage([string]$Fault) {
     [IO.File]::Delete($legacy)
 }
 
+function Test-PreviousManifest([string]$Fault) {
+    # Use the real cleanup functions without evaluating release.ps1's entry
+    # point. All fixtures and the transaction live in this test's own dist.
+    $source = Join-Path $root 'scripts\release.ps1'
+    $tree = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
+    foreach ($node in $tree.EndBlock.Statements) {
+        if ($node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -in 'Get-OldReleasePackages','Remove-OldReleasePackages') {
+            . ([scriptblock]::Create($node.Extent.Text))
+        }
+    }
+    $dist = (New-Item -ItemType Directory -Path (Join-Path $run "manifest-$Fault")).FullName
+    $oldPackages = @{}
+    $legacy = @('ICM.exe','ICM-Setup-1.0.10-x64.exe','ICM-Portable-1.0.10-x64.zip')
+    # Both names and the manifest hashes agree, but these versions cannot
+    # have come from a valid release. Keep both files.
+    if ($Fault -eq 'LeadingZero') { $legacy = $legacy -replace '1\.0\.10','01.0.10' }
+    if ($Fault -eq 'OutOfRange') { $legacy = $legacy -replace '1\.0\.10','0.65536.10' }
+    $other = Join-Path $dist 'ICM-Portable-1.0.9-x64.zip'
+    [IO.File]::WriteAllText($other, 'unregistered')
+    $lines = foreach ($item in $legacy) {
+        $path = Join-Path $dist $item
+        [IO.File]::WriteAllText($path, "old $item")
+        '{0}  {1}' -f (Get-ICMReleaseHash $path).ToLowerInvariant(), $item
+    }
+    $setup = Join-Path $dist $legacy[1]
+    $zip = Join-Path $dist $legacy[2]
+    $manifest = Join-Path $dist 'SHA256SUMS.txt'
+    if ($Fault -eq 'Duplicate') { $lines[0] = $lines[1] }
+    if ($Fault -eq 'Mixed') { $lines[2] = $lines[2].Replace('1.0.10','1.0.8') }
+    if ($Fault -eq 'Incomplete') { $lines = $lines[0..1] }
+    if ($Fault -ne 'Absent') { [IO.File]::WriteAllLines($manifest, [string[]]$lines) }
+    if ($Fault -eq 'Mismatch') { [IO.File]::WriteAllText($zip, 'unowned zip') }
+    $WarningPreference = 'SilentlyContinue'
+    Publish-ICMRelease $dist $number -Prepare {
+        param($scratch, $items, $created, $previous)
+        if ($Fault -eq 'Swapped') {
+            [IO.File]::WriteAllLines($manifest, [string[]]$lines[2..0])
+        }
+        Get-OldReleasePackages $previous
+        if ($Fault -eq 'Swapped') { [IO.File]::WriteAllLines($manifest, [string[]]$lines) }
+        if ($Fault -eq 'Later') { [IO.File]::WriteAllText($zip, 'later change') }
+        foreach ($product in ($items + 'SHA256SUMS.txt')) {
+            $candidate = Join-Path $scratch $product
+            [IO.File]::WriteAllText($candidate, "new $product")
+            $created[$product] = Get-ICMReleaseHash $candidate
+        }
+    } -Verify {} -AfterCommit { Remove-OldReleasePackages }
+    $valid = $Fault -in 'Clean','Mismatch','Later'
+    if ([IO.File]::Exists($setup) -eq $valid -or [IO.File]::Exists($zip) -eq ($Fault -eq 'Clean') -or
+        [IO.File]::ReadAllText($other) -cne 'unregistered' -or
+        ($Fault -eq 'Mismatch' -and [IO.File]::ReadAllText($zip) -cne 'unowned zip') -or
+        ($Fault -eq 'Later' -and [IO.File]::ReadAllText($zip) -cne 'later change')) {
+        throw "Wrong cleanup for $Fault"
+    }
+    foreach ($file in $files) { [IO.File]::Delete((Join-Path $dist $file)) }
+    foreach ($path in $setup,$zip,$other) { [IO.File]::Delete($path) }
+    [IO.Directory]::Delete($dist, $false)
+}
+
 function Test-StageOwnership([string]$Fault) {
     $output = (New-Item -ItemType Directory -Path (Join-Path $run $Fault)).FullName
     $state = @{ Stage = ''; External = '' }
@@ -172,7 +232,7 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
     $handles = [Collections.Generic.List[IO.FileStream]]::new()
     $checks = [Collections.Generic.List[string]]::new()
     $reason = $null
-    if ($Fault -in 'Race','RaceCreate','RaceRemove','Lock') {
+    if ($Fault -in 'Race','RaceCreate','RaceRemove','RaceBackup','RollbackBackup','Lock','FinalWrite') {
         # Inject a competing write after the destination was read but before
         # the real File.Replace. Its backup must reveal the actual occupant.
         $hashFunction = (Get-Command Get-ICMReleaseHash).ScriptBlock
@@ -180,17 +240,40 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
         $race = @{ Fired = $false }
         function Get-ICMReleaseHash([string]$Path) {
             $value = & $hashFunction $Path
-            if ($checks.Count -eq 1 -and $Path -eq $raceTarget -and !$race.Fired) {
+            if ($Fault -eq 'FinalWrite') {
+                if ($checks.Count -eq 2 -and !$race.Fired -and $Path -eq $raceTarget) {
+                    # The hash was just read. A non-cooperating writer may
+                    # still try to edit this file while other hashes are read.
+                    $race.Fired = $true
+                    foreach ($file in $files) {
+                        foreach ($p in (Join-Path $output $file), (Join-Path $checks[0] ($file + '.old'))) {
+                            if (!(Test-Path -LiteralPath $p)) { continue }
+                            try { [IO.File]::WriteAllText($p, 'external change') }
+                            catch [IO.IOException] { continue }
+                            throw "File remained writable during final verification: $p"
+                        }
+                    }
+                }
+            } elseif ($Fault -eq 'RollbackBackup') {
+                if ($checks.Count -eq 2 -and !$race.Fired -and
+                    $Path -eq (Join-Path $checks[0] ($files[$LockIndex] + '.old'))) {
+                    $race.Fired = $true
+                    [IO.File]::WriteAllText($Path, 'external change')
+                }
+            } elseif ($checks.Count -eq 1 -and $Path -eq $raceTarget -and !$race.Fired) {
                 $race.Fired = $true
                 if ($Fault -eq 'Lock') { $handles.Add([IO.File]::Open($Path, 'Open', 'Read', 'None')) }
                 elseif ($Fault -eq 'RaceRemove') { [IO.File]::Delete($Path) }
+                elseif ($Fault -eq 'RaceBackup') {
+                    [IO.File]::WriteAllText((Join-Path $checks[0] ($files[$LockIndex] + '.old')), 'unexpected backup')
+                }
                 else { [IO.File]::WriteAllText($Path, 'external change') }
             }
             return $value
         }
     }
-    $earlyConflict = $Fault -in 'Changed','Created','Deleted','Race','RaceCreate','RaceRemove'
-    $lateConflict = $Fault -in 'External','PostCheck','Removed','Backup'
+    $earlyConflict = $Fault -in 'Changed','Created','Deleted','Race','RaceCreate','RaceRemove','RaceBackup'
+    $lateConflict = $Fault -in 'External','PostCheck','Removed','Backup','RollbackBackup'
     if ($earlyConflict -or $lateConflict) { $WarningPreference = 'SilentlyContinue' }
     try {
         Publish-ICMRelease -Directory $output -Version $number -Prepare {
@@ -219,6 +302,7 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
                 if ($Fault -eq 'Deleted') { [IO.File]::Delete($path) }
             }
             if ($lateConflict -and $folder -eq $output) {
+                if ($Fault -eq 'RollbackBackup') { throw 'Injected verification failure' }
                 $path = Join-Path $folder $files[$LockIndex]
                 if ($Fault -eq 'Removed') { [IO.File]::Delete($path) }
                 elseif ($Fault -eq 'Backup') {
@@ -244,8 +328,9 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
         ($checks.Count -eq 2 -and $checks[1] -ne $output)) {
         throw "Unexpected verification order in $output. $reason"
     }
-    if ($Fault -eq 'Success') {
+    if ($Fault -in 'Success','FinalWrite') {
         if ($reason) { throw $reason }
+        if ($Fault -eq 'FinalWrite' -and !$race.Fired) { throw 'Missed final write injection' }
     } elseif ($earlyConflict -or $lateConflict) {
         $work = $checks[0]
         $target = Join-Path $output $files[$LockIndex]
@@ -255,7 +340,12 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
         }
         if ($Fault -in 'Deleted','Removed','RaceRemove') {
             if (Test-Path -LiteralPath $target) { throw "Did not preserve external removal in $output" }
-        } elseif ($Fault -eq 'Backup') {
+        } elseif ($Fault -eq 'RaceBackup') {
+            if ([IO.File]::ReadAllText($saved) -cne 'unexpected backup' -or
+                (Get-ICMReleaseHash $target) -ne $before[$files[$LockIndex]]) {
+                throw "Did not preserve late competing backup and restore original in $output"
+            }
+        } elseif ($Fault -in 'Backup','RollbackBackup') {
             if ([IO.File]::ReadAllText($saved) -cne 'external change' -or
                 [IO.File]::ReadAllText($target) -cne "new $($files[$LockIndex])") {
                 throw "Did not preserve changed backup and published candidate in $output"
@@ -263,7 +353,7 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
         } elseif ([IO.File]::ReadAllText($target) -cne 'external change') {
             throw "Did not preserve external write in $output"
         }
-        if ($lateConflict -and $Fault -ne 'Backup' -and
+        if ($lateConflict -and $Fault -notin 'Backup','RollbackBackup' -and
             (Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $before[$files[$LockIndex]]) {
             throw "Missing recovery backup in $output"
         }
@@ -284,7 +374,7 @@ function Test-Publication([int]$Mask, [string]$Fault, [int]$LockIndex = -1) {
     foreach ($file in $files) {
         $path = Join-Path $output $file
         if (($earlyConflict -or $lateConflict) -and $file -eq $files[$LockIndex]) { continue }
-        if ($Fault -eq 'Success') {
+        if ($Fault -in 'Success','FinalWrite') {
             if ([IO.File]::ReadAllText($path) -cne "new $file") { throw "Missing new file: $path" }
         } elseif ($before.ContainsKey($file)) {
             if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $before[$file]) {
@@ -304,6 +394,10 @@ Test-ReleaseLocks
 Write-Host 'PASS  Exclusive output and project locks, standalone build entry points and release after disposal'
 foreach ($fault in 'Clean','Early','Late','Double') { Test-PreviousPackage $fault }
 Write-Host 'PASS  Old package cleanup preserves concurrent writers and both sides of a second conflict'
+foreach ($fault in 'Clean','Absent','Incomplete','Duplicate','Mixed','Mismatch','Later','Swapped','LeadingZero','OutOfRange') {
+    Test-PreviousManifest $fault
+}
+Write-Host 'PASS  Only older packages matching the original, complete manifest are removed'
 foreach ($fault in 'RejectedCandidate','UnknownBackup','UnknownCandidate','MissingRegistration') { Test-StageOwnership $fault }
 Write-Host 'PASS  Stage cleanup preserves changed and unregistered candidates and unexpected backups'
 foreach ($i in 0..3) { Test-Publication 15 Lock $i }
@@ -313,10 +407,15 @@ foreach ($mask in 0..15) {
     Test-Publication $mask Success
 }
 Write-Host 'PASS  Final verification rollback and success for all 16 previous-file combinations'
+foreach ($i in 0..3) {
+    Test-Publication 15 FinalWrite $i
+    Test-Publication 0 FinalWrite $i
+}
+Write-Host 'PASS  All outputs and backups remain read-only through the commit decision'
 Test-Publication 15 Prepare
 Test-Publication 15 Before
 foreach ($i in 0..3) {
-    foreach ($fault in 'Changed','Deleted','Race','RaceRemove','External','PostCheck','Removed','Backup') {
+    foreach ($fault in 'Changed','Deleted','Race','RaceRemove','RaceBackup','External','PostCheck','Removed','Backup','RollbackBackup') {
         Test-Publication 15 $fault $i
     }
     Test-Publication (15 -bxor (1 -shl $i)) Created $i

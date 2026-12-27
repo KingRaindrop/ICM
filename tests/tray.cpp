@@ -5,7 +5,9 @@
 #include <shellapi.h>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <set>
+#include "allocation-failure.h"
 
 namespace {
 constexpr wchar_t target[] = L"C:\\Demo\\sample.exe";
@@ -13,14 +15,15 @@ struct Shell {
     bool v4{}, ready{true}, responsive{true}, timerOk{true}, notifyOk{true};
     bool postOk{true}, available{true}, delayed{}, spawnFail{}, existing{true};
     bool explorer{true}, extended{}, differentImage{}, uiClosing{};
-    bool imageDenied{};
+    bool imageDenied{}, initializing{};
     DWORD imageLength{};
     unsigned shortQueries{}, longQueries{}, inspectAdvice{};
     unsigned opens{}, inspections{}, menus{}, warnings{}, beeps{}, delay{}, sends{};
     unsigned dialogs{}, spawned{}, done{}, unconfirmed{}, adds{}, replies{};
+    unsigned memoryErrors{}, uncertainDialogs{};
     UINT posted{};
     DWORD_PTR openReply{};
-    WPARAM lastWP{}, lastOpenRequest{};
+    WPARAM lastWP{}, lastOpenRequest{}, retiring{};
     LPARAM lastLP{};
     std::wstring command;
     POINT point{};
@@ -35,6 +38,7 @@ struct Shell {
 struct Lifecycle {
     HANDLE gate{}, process{};
     bool held{}, timeout{}, abandoned{}, registering{}, staleOwner{}, denied{}, hung{}, queued{};
+    bool marked{}, denyMarker{}, wrongParent{};
     DWORD now{}, waitForRegistration{}, waited{};
     unsigned created{}, closes{}, ownerChecks{};
     void* host{};
@@ -64,10 +68,10 @@ DWORD mockWait(HANDLE object,DWORD timeout) {
         return life.abandoned?WAIT_ABANDONED:WAIT_OBJECT_0;
     }
     if (life.process && object==life.process) {
-        assert(life.held && life.queued && timeout<=4000);
+        assert(life.held && life.queued && life.marked && timeout<=5000);
         life.waited=timeout;
         if (life.hung) return WAIT_TIMEOUT;
-        life.queued=false;
+        life.queued=life.marked=false;
         sim.existing=false;
         return WAIT_OBJECT_0;
     }
@@ -80,6 +84,10 @@ BOOL mockRelease(HANDLE gate) {
     return TRUE;
 }
 HANDLE mockOpenProcess(DWORD access,BOOL inherit,DWORD pid) {
+    if (access==PROCESS_QUERY_LIMITED_INFORMATION && pid==GetCurrentProcessId()+1) {
+        assert(life.held && sim.imageLength);
+        return CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    }
     if (access!=SYNCHRONIZE) return OpenProcess(access,inherit,pid);
     assert(life.held && pid==GetCurrentProcessId()+1);
     if (life.denied) return nullptr;
@@ -164,13 +172,17 @@ BOOL testImage(HANDLE process, DWORD flags, LPWSTR text, PDWORD size) {
 }
 BOOL post(HWND dest, UINT msg, WPARAM wp, LPARAM lp) {
     if (!sim.postOk) {SetLastError(ERROR_INVALID_WINDOW_HANDLE);return FALSE;}
+    if (msg==WM_APP+17) {
+        sim.retiring=wp;
+        return TRUE;
+    }
     if (dest==life.tray()) {
         assert(life.held);
         if (msg==WM_CLOSE) {
-            assert(life.process);
+            assert(life.marked);
             life.queued=true;
             ++life.closes;
-        }
+        } else assert(!life.marked && !life.queued);
     }
     sim.posted=msg;
     sim.lastWP=wp;
@@ -189,6 +201,13 @@ BOOL spawn(LPCWSTR, LPWSTR command, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES
 }
 BOOL processCode(HANDLE, DWORD* code) { *code=sim.done; return TRUE; }
 LRESULT send(HWND dest, UINT msg, WPARAM wp, LPARAM arg, UINT flags, UINT wait, PDWORD_PTR reply) {
+    if (dest==life.tray()) {
+        assert(life.held && msg==WM_COPYDATA && wait==2000 && (flags & SMTO_BLOCK));
+        ++sim.sends;
+        *reply=sim.openReply;
+        if (sim.delayed) { SetLastError(ERROR_TIMEOUT); return 0; }
+        return 1;
+    }
     assert(dest == sim.ui() && wait <= 50 && (flags & SMTO_ABORTIFHUNG));
     ++sim.sends;
     if (!sim.responsive) return 0;
@@ -208,7 +227,10 @@ LRESULT send(HWND dest, UINT msg, WPARAM wp, LPARAM arg, UINT flags, UINT wait, 
     } else {
         assert(msg == WM_APP+10);
         *reply=sim.openReply;
-        if (*reply==icm::openUnavailable) return 1;
+        if (*reply==icm::openUnavailable) {
+            if (!wp || wp!=sim.lastOpenRequest) return 1;
+            *reply=TRUE; // The closing UI already processed this numbered open.
+        }
         if (wp && arg) post(reinterpret_cast<HWND>(arg),icm::openAccepted,wp,GetCurrentProcessId());
         if (icm::acceptWindowOpen(wp,sim.lastOpenRequest)) ++sim.opens;
     }
@@ -216,6 +238,16 @@ LRESULT send(HWND dest, UINT msg, WPARAM wp, LPARAM arg, UINT flags, UINT wait, 
     return 1;
 }
 UINT testPopup(int x, int y) { ++sim.menus; sim.point={x,y}; return 0; }
+int dialog(HWND, LPCWSTR message, LPCWSTR title, UINT flags) {
+    assert(!life.held && !wcsstr(message,L"sample") && !wcsstr(title,L"sample"));
+    ++sim.dialogs;
+    if (wcsstr(message,L"内存不足")) ++sim.memoryErrors;
+    if (wcsstr(message,L"未收到")) {
+        assert((flags & MB_ICONMASK)==MB_ICONWARNING);
+        ++sim.uncertainDialogs;
+    } else assert((flags & MB_ICONMASK)==MB_ICONERROR);
+    return IDOK;
+}
 }
 
 #define RegisterWindowMessageW(s) 0xc001
@@ -224,7 +256,12 @@ UINT testPopup(int x, int y) { ++sim.menus; sim.point={x,y}; return 0; }
 #define KillTimer disarm
 #define GetWindowLongPtrW(h,i) reinterpret_cast<LONG_PTR>(h)
 #define FindWindowExW(p,prev,cls,title) (sim.ready && !prev ? sim.ui() : nullptr)
+#define IsWindowVisible(hwnd) ((hwnd)==sim.ui() && !sim.initializing)
 #define GetWindowThreadProcessId testOwner
+#define GetProcessId(h) (GetCurrentProcessId()+(life.wrongParent?2u:1u))
+#define GetPropW(h,key) (life.marked?reinterpret_cast<HANDLE>(h):nullptr)
+#define SetPropW(h,key,v) (!life.denyMarker && (life.marked=true))
+#define RemovePropW(h,key) (life.marked=false)
 #define GetModuleFileNameW testModule
 #define QueryFullProcessImageNameW testImage
 #define ReplyMessage(result) (++sim.replies)
@@ -253,7 +290,7 @@ UINT testPopup(int x, int y) { ++sim.menus; sim.point={x,y}; return 0; }
 #define PostQuitMessage(code) ((void)0)
 #define GetFileAttributesW(path) (sim.available ? FILE_ATTRIBUTE_NORMAL : INVALID_FILE_ATTRIBUTES)
 #define CreateProcessW spawn
-#define MessageBoxW(...) (++sim.dialogs)
+#define MessageBoxW dialog
 #define GetExitCodeProcess processCode
 #define PostMessageW post
 #define MessageBeep(style) (++sim.beeps)
@@ -322,6 +359,245 @@ static void testTrayLifetime() {
     std::puts("PASS: immediate restart, exit during registration, stale owner and bounded shutdown");
 }
 
+static void testQueuedExit() {
+    using namespace icm;
+    HANDLE parent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    assert(parent);
+    for (bool settings:{false,true}) for (int mode=0;mode<3;++mode) {
+        sim={};life={};
+        life.hung=true;
+        if (settings) {
+            assert(requestOwnedTrayExit(parent));
+            assert(requestOwnedTrayExit(parent)); // Do not enqueue a second close.
+        } else assert(requestTrayExit()==1 && life.waited==4000);
+        assert(life.closes==1 && life.marked && life.queued && !life.held);
+        const bool hidden=mode==1;
+        const std::wstring inspect=mode==2?target:L"";
+        // A still-hung tray cannot acknowledge any kind of launch.
+        assert(runTray(hidden,inspect)==1 && life.waited==5000 && life.marked);
+        assert(!life.created && !sim.spawned && sim.posted==WM_CLOSE && !life.held);
+        life.hung=false;
+        assert(runTray(hidden,inspect)==0 && !life.held && !life.queued && !life.marked);
+        assert(life.created==1 && sim.spawned==unsigned(!hidden));
+        assert((sim.command.find(target)!=std::wstring::npos)==(mode==2));
+    }
+    for (int mode=0;mode<6;++mode) {
+        sim={};life={};
+        life.wrongParent=mode==0;
+        sim.postOk=mode!=1;
+        sim.existing=mode!=2;
+        life.timeout=mode==3;
+        life.denyMarker=mode==4;
+        if (mode==5) assert(SetEvent(parent));
+        assert(!requestOwnedTrayExit(parent) && !life.marked && !life.closes && !life.held);
+        assert(!requestOwnedTrayExit(nullptr));
+        if (mode==1 || mode==4) {
+            assert(requestTrayExit()==1 && !life.marked && !life.queued);
+            sim.postOk=true;
+            assert(runTray(false)==0 && !life.created); // Keep the original tray.
+        }
+    }
+    CloseHandle(parent);
+    sim={};life={};
+    std::puts("PASS: owned quit, queued close and bounded relaunch for foreground, tray and inspect");
+}
+
+static void testInspectFeedback() {
+    using namespace icm;
+    sim={};life={};
+    assert(runInspect(L"bad.exe")==1 && !sim.dialogs && !sim.sends);
+    sim.available=false;
+    assert(runInspect(target)==1 && sim.dialogs==1 && !sim.sends && !sim.spawned);
+    for (int fault:{0,1}) {
+        sim={};life={};
+        denyAfter=fault;
+        assert(runInspect(target)==1 && denyAfter==-1);
+        assert(sim.dialogs==1 && sim.memoryErrors==1 && !sim.sends && !sim.spawned);
+    }
+    for (int mode:{0,1,2,3}) {
+        sim={};life={};
+        sim.imageLength=80;
+        sim.openReply=mode!=1;
+        sim.delayed=mode==2;
+        sim.differentImage=mode==3;
+        assert(runInspect(target)==int(mode!=0));
+        assert(sim.sends==unsigned(mode!=3) && !sim.spawned && !life.held);
+        assert(sim.dialogs==unsigned(mode!=0) && !sim.memoryErrors);
+        assert(sim.uncertainDialogs==unsigned(sim.delayed));
+    }
+    sim={};life={};
+    std::puts("PASS: invalid or unavailable selection, allocation failures, acceptance, refusal, timeout and mismatched tray");
+}
+
+static void testPauseHandoff() {
+    using namespace icm;
+    for (bool early:{false,true}) for (bool spawnFail:{false,true}) {
+        sim={};
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.iconReady=true;
+        host.child=CreateEventW(nullptr,TRUE,TRUE,nullptr);
+        const auto old=host.pid=GetCurrentProcessId()+1;
+        sim.spawnFail=spawnFail;
+        if (early) trayProc(host.window,pauseFailed,old,1);
+        host.show();
+        assert(sim.retiring==old && sim.spawned==1 && !!host.child!=spawnFail);
+        trayProc(host.window,pauseFailed,old+1,1);
+        trayProc(host.window,pauseFailed,old,1);
+        trayProc(host.window,pauseFailed,old,1);
+        assert(sim.warnings==1);
+        trayProc(host.window,forgetChild,sim.retiring,0);
+        trayProc(host.window,pauseFailed,old,2);
+        assert(sim.warnings==1);
+        if (!spawnFail) {
+            trayProc(host.window,pauseFailed,host.pid,1);
+            trayProc(host.window,pauseFailed,host.pid,1);
+            trayProc(host.window,pauseFailed,host.pid,2);
+            assert(sim.warnings==3);
+        }
+        host.close();
+    }
+    // Two synchronous launches can both run ahead of an earlier child's
+    // warning. Each marker must revoke just its own earlier process.
+    for (int timing:{0,1,2}) {
+        sim={};
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.iconReady=true;
+        host.child=CreateEventW(nullptr,TRUE,TRUE,nullptr);
+        const auto first=host.pid=GetCurrentProcessId()+21;
+        if (!timing) trayProc(host.window,pauseFailed,first,1);
+        assert(inspectFromLauncher(host.window) && sim.retiring==first);
+        const auto second=host.pid;
+        if (timing==1) trayProc(host.window,pauseFailed,first,1);
+        assert(SetEvent(host.child));
+        assert(inspectFromLauncher(host.window) && sim.retiring==second);
+        // The synthetic launcher reuses a PID for the third generation.
+        assert(host.pid==second && sim.spawned==2);
+        trayProc(host.window,pauseFailed,first,1);
+        trayProc(host.window,pauseFailed,first,1);
+        assert(sim.warnings==1);
+        trayProc(host.window,forgetChild,first,0);
+        trayProc(host.window,pauseFailed,first,2);
+        assert(sim.warnings==1);
+        trayProc(host.window,pauseFailed,second,1);
+        trayProc(host.window,pauseFailed,second,1);
+        assert(sim.warnings==2);
+        trayProc(host.window,forgetChild,second,0);
+        trayProc(host.window,pauseFailed,host.pid,1);
+        assert(sim.warnings==3 && host.retired.empty());
+        host.close();
+    }
+    for (bool postFails:{true,false}) {
+        sim={};
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.pid=GetCurrentProcessId()+1;
+        sim.postOk=!postFails;
+        if (!postFails) denyAfter=0;
+        host.retireChild();
+        assert(denyAfter==-1 && host.retired.empty());
+        trayProc(host.window,pauseFailed,host.pid,1);
+        assert(!sim.warnings && !sim.beeps);
+    }
+    sim={};
+    std::puts("PASS: pause warnings across multiple replacements, repeated PID, duplicates, queue and allocation failure");
+}
+
+static void testLaunchMemory() {
+    using namespace icm;
+    for (int fault=0;fault<3;++fault) {
+        sim={};
+        sim.imageLength=80;
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.iconReady=true;
+        // Input copy, canonical path and, after ReplyMessage, command buffer.
+        denyAfter=fault;
+        const auto accepted=inspectFromLauncher(host.window);
+        assert(denyAfter==-1 && accepted==(fault==2));
+        assert(sim.replies==unsigned(fault==2) && sim.dialogs==sim.replies);
+        assert(!host.child && !host.openTimer && host.inspect.empty() && !sim.spawned);
+        assert(inspectFromLauncher(host.window) && host.child && sim.spawned==1);
+        host.close();
+    }
+    for (DWORD length:{80ul,MAX_PATH-1ul,MAX_PATH+0ul,1024ul,32768ul}) {
+        sim={};sim.imageLength=length;
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.iconReady=true;
+        denyAfter=0;
+        trayProc(host.window,openWindow,0,0);
+        assert(denyAfter==-1 && sim.dialogs==1 && !host.child && !host.openTimer && !sim.spawned);
+        largestRequest=0;
+        const unsigned runs=length==80?1000:1;
+        for (unsigned i=0;i<runs;++i) {
+            host.show();
+            if (length>=32768) {
+                assert(sim.dialogs==2 && !host.child && !sim.spawned);
+                continue;
+            }
+            assert(host.child && host.openTimer && sim.spawned==i+1);
+            assert(sim.command.find(L"\" --window ")==length+1);
+            // Normal timer dispatch follows the queue marker for the old
+            // child. Do not accumulate an artificial backlog of 1,000 PIDs.
+            if (i) {
+                assert(host.retired.size()==1);
+                trayProc(host.window,forgetChild,sim.retiring,0);
+                assert(host.retired.empty());
+            }
+            trayProc(host.window,WM_TIMER,host.openTimer,0);
+            assert(SetEvent(host.child));
+        }
+        if (length<MAX_PATH) assert(largestRequest<4096);
+        host.close();
+    }
+    for (bool fail:{false,true}) {
+        sim={};
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        sim.spawnFail=fail;
+        std::wstring path(30000,L'a');
+        path.replace(0,3,L"C:\\").replace(path.size()-4,4,L".exe");
+        host.show(std::move(path));
+        assert(sim.spawned==1 && sim.dialogs==unsigned(fail));
+        assert(host.inspect.empty() && host.inspect.capacity()<=MAX_PATH);
+        host.close();
+    }
+    std::puts("PASS: released 30000-character selection buffers on launch success and failure");
+    sim={};
+    std::puts("PASS: allocation failures before and after reply, long paths and 1000 compact launches");
+}
+
+static void testClosingOpen() {
+    using namespace icm;
+    for (bool applied:{false,true}) {
+        sim={};
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.iconReady=true;
+        host.child=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        host.pid=GetCurrentProcessId();
+        sim.responsive=applied;
+        sim.delayed=true;
+        sim.postOk=false;
+        host.show();
+        assert(host.uncertain && host.openTimer && sim.opens==unsigned(applied) && !sim.posted);
+        sim.responsive=sim.postOk=true;
+        sim.delayed=false;
+        sim.openReply=openUnavailable;
+        trayProc(host.window,WM_TIMER,host.openTimer,0);
+        assert(!host.uncertain && bool(host.openTimer)!=applied);
+        assert(sim.posted==(applied?openAccepted:0u));
+        assert(SetEvent(host.child));
+        trayProc(host.window,WM_TIMER,host.openTimer,0);
+        assert(sim.spawned==unsigned(!applied) && sim.opens==unsigned(applied) && !sim.warnings);
+        host.close();
+    }
+    sim={};
+    std::puts("PASS: shutdown retries only a confirmed unapplied open after timeout");
+}
+
 static void testInspectStartup() {
     using namespace icm;
     Host host;
@@ -344,6 +620,49 @@ static void testInspectStartup() {
     host.close();
     sim={};
     std::puts("PASS: cold inspection hints survive startup failures without retaining a selected path");
+}
+
+static void testStartupReady() {
+    using namespace icm;
+    for (int outcome:{0,1,2,3}) {
+        sim={};
+        Host host;
+        host.window=reinterpret_cast<HWND>(&host);
+        host.iconReady=true;
+        sim.initializing=true;
+        host.show(target);
+        assert(host.childWindow()==sim.ui() && host.checkingStartup && sim.delay==250);
+        const auto ui=reinterpret_cast<LPARAM>(sim.ui());
+        trayProc(host.window,windowReady,host.pid+1,ui);
+        trayProc(host.window,windowReady,host.pid,reinterpret_cast<LPARAM>(host.window));
+        assert(host.openTimer && host.checkingStartup);
+        auto tick=[&]{trayProc(host.window,WM_TIMER,host.openTimer,0);};
+        tick();
+        assert(host.openTimer && host.checkingStartup && !sim.warnings);
+        const auto timer=host.openTimer;
+        if (outcome==0) {
+            sim.done=1;
+            assert(SetEvent(host.child));
+            tick();
+            assert(!host.child);
+        } else if (outcome==1) {
+            trayProc(host.window,windowReady,host.pid,ui);
+        } else if (outcome==2) {
+            sim.initializing=false; // Shown by a legacy window without an ACK.
+            tick();
+        } else {
+            unsigned elapsed=250;
+            while (host.openTimer && elapsed<=15000){elapsed+=sim.delay;tick();}
+            assert(elapsed==15000);
+        }
+        trayProc(host.window,WM_TIMER,timer,0);
+        assert(!host.openTimer && !host.checkingStartup && sim.timers.empty());
+        assert(sim.warnings==unsigned(outcome==0 || outcome==3) && sim.inspectAdvice==sim.warnings);
+        assert(!sim.sends && sim.spawned==1);
+        host.close();
+    }
+    sim={};
+    std::puts("PASS: slow WM_CREATE, explicit ready receipt, legacy display and bounded failure without replay");
 }
 
 static void testImageBuffers() {
@@ -370,7 +689,13 @@ static void testImageBuffers() {
 int main() {
     using namespace icm;
     testTrayLifetime();
+    testQueuedExit();
+    testInspectFeedback();
+    testPauseHandoff();
+    testLaunchMemory();
+    testClosingOpen();
     testInspectStartup();
+    testStartupReady();
     testImageBuffers();
     Host host;
     host.window=reinterpret_cast<HWND>(&host);
@@ -379,6 +704,12 @@ int main() {
     host.pid=GetCurrentProcessId();
     host.icon.uID=1;
     host.installIcon();
+    const auto warningsBefore=sim.warnings;
+    trayProc(host.window,pauseFailed,host.pid+1,0);
+    assert(sim.warnings==warningsBefore);
+    trayProc(host.window,pauseFailed,host.pid,0);
+    assert(sim.warnings==warningsBefore+1);
+    sim.warnings=warningsBefore;
     auto event=[&](WPARAM wp, LPARAM lp){ trayProc(host.window,trayEvent,wp,lp); };
     auto tick=[&]{ trayProc(host.window,WM_TIMER,host.openTimer,0); };
     auto reopen=[&]{ trayProc(host.window,openWindow,0,0); };

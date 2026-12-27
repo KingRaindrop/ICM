@@ -151,10 +151,14 @@ Name: "desktopicon"; Description: "{cm:Desktop}"; Flags: unchecked
 Name: "startmenu"; Description: "{cm:Start}"
 Name: "contextmenu"; Description: "{cm:RightClick}"; Flags: unchecked
 
+[Dirs]
+Name: "{app}"; Flags: uninsalwaysuninstall; Check: CreatedInstallFolder
+
 [Files]
 Source: "brand.bmp"; Flags: dontcopy
-Source: "{#Program}"; DestDir: "{app}"; Components: core; Flags: ignoreversion uninsneveruninstall; AfterInstall: VerifyCore
-Source: "Guide.html"; DestDir: "{app}"; Components: guide; Flags: ignoreversion uninsneveruninstall; AfterInstall: VerifyGuide
+; Publish and verify both files in ssInstall, before Inno commits any state.
+Source: "{#Program}"; Flags: dontcopy
+Source: "Guide.html"; Flags: dontcopy
 
 #ifdef FileTest
 [INI]

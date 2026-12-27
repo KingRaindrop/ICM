@@ -162,11 +162,15 @@ UDP 表只显示本地端点，IPv6 不支持强制终止单条连接。
 
 ## 开发与验证
 
-1.0.11 的变更和测试范围见[更新日志](CHANGELOG.md)和[发行验证](docs/validation-1.0.11.md)。开发版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
+1.0.11 的变更和测试范围见[更新日志](CHANGELOG.md)和[发行验证](docs/validation-1.0.11.md)。当前源码构建的开发版、预览版、发行便携版和安装版各有独立的托盘和窗口。启动、查看 EXE 连接和退出请求只发往同类构建。各个发行便携版副本仍共用一个实例。
 
 需要 Visual Studio 2022 Build Tools 的 MSVC x64 工具链及 Windows SDK。使用 `C++20`、Win32、Direct2D 和 DirectWrite，静态链接 `C++` 运行库。资源图标已包含。打包另需 Inno Setup 7 x64。自签名构建与验签请使用 PowerShell 7.4 或更高版本，详见[开发者构建](docs/installer.md#开发者构建)。日常运行无需安装额外运行库。
 
 `release.cmd` 优先使用 PowerShell 7，找不到 `pwsh.exe` 时回退到 Windows PowerShell 5.1。所选环境需允许执行项目脚本。若提示脚本被阻止，可用 `Get-ExecutionPolicy -List` 查看限制。发行入口不会更改执行策略。
+
+当前开发版的验证记录按轮次分为[首轮 20 项](docs/validation-twenty-fixes.md)、[后续 18 项](docs/validation-eighteen-fixes.md)和[本轮 15 项](docs/validation-1.0.11-fifteen.md)。本轮重点覆盖搜索和规则刷新、安装中断恢复、托盘通知、打包时的并发写入和大表扫描。
+
+打包完成后，只清理上一份完整清单中版本有效且摘要仍相符的旧版安装包和便携 ZIP。清单缺失或无法核验时保留旧包。
 
 <details>
 <summary><strong>构建、打包和测试命令</strong></summary>

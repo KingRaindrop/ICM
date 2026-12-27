@@ -64,7 +64,8 @@ function Get-TestUninstaller {
     $path
 }
 
-function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', [switch]$Reject, [switch]$Blocked, [switch]$LateFailure, [switch]$Foreign) {
+function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', [switch]$Reject, [switch]$Blocked, [switch]$LateFailure, [switch]$Foreign, [switch]$GuideFailure,
+                          [ValidateSet('core','guide')][string]$VerifyFailure) {
     Assert-PlainPath $root
     Assert-PlainPath $tempDir
     if (Test-Path -LiteralPath $app) { Assert-PlainPath $app }
@@ -76,7 +77,9 @@ function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', 
         $package = if ($File -eq $old.Path) { $old } else { $new }
         Assert-Check ((Get-FileHash -LiteralPath $File).Hash -eq $package.Hash) 'Test package changed'
         $flags += " /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS $Options"
-        if ($LateFailure) { $flags += ' /ICMLockAfterCore=1' }
+        if ($VerifyFailure) { $flags += " /ICMVerifyFailure=$VerifyFailure" }
+        if ($GuideFailure) { $flags += ' /ICMLockAfterCore=6' }
+        elseif ($LateFailure) { $flags += ' /ICMLockAfterCore=1' }
     } else {
         Assert-Check ($File -eq (Get-TestUninstaller)) 'Unverified uninstaller'
         if ($Options) {
@@ -86,10 +89,15 @@ function Invoke-TestSetup([string]$File, [string]$Stage, [string]$Options = '', 
     }
     $process = Start-Process -FilePath $File -ArgumentList $flags -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
     try { $code = $process.ExitCode } finally { $process.Dispose() }
-    if ($LateFailure) {
+    if ($VerifyFailure) {
         $detail = Get-Content -LiteralPath $log -Raw
+        Assert-Check ($code -ne 0 -and $detail.Contains("ICM test verification failure: $VerifyFailure") -and
+            !$detail.Contains('Installation process succeeded')) "Expected fatal copy error in $Stage (exit $code). See $log"
+    } elseif ($LateFailure -or $GuideFailure) {
+        $detail = Get-Content -LiteralPath $log -Raw
+        $expected = if ($GuideFailure) { 'ICM retained verified digest for retry: Guide.html' } else { 'ICM restored previous ICM.exe' }
         Assert-Check ($code -ne 0 -and $detail -match 'ICM test lock acquired after core replacement' -and
-            $detail -match 'Rolling back changes' -and $detail -match 'ICM restored previous ICM.exe') "Expected a rollback after replacing the core (exit $code). See $log"
+            $detail -match 'Rolling back changes' -and $detail.Contains($expected)) "Expected a rollback after replacing the core (exit $code). See $log"
     } elseif ($Foreign) {
         Assert-Check ($File -eq $new.Path -and $code -eq 7) "Expected task conflict (exit $code). See $log"
     } elseif ($Blocked) {
@@ -299,6 +307,12 @@ function Test-UpgradeLifecycle {
     $seeded = $false
     $allOptions = '/TASKS=desktopicon,startmenu,contextmenu /COMPONENTS=core,guide'
     try {
+        foreach ($name in 'core','guide') {
+            Invoke-TestSetup $new.Path "00-invalid-$name" ('/DIR="{0}" {1}' -f $app, $allOptions) -VerifyFailure $name
+            foreach ($entry in @($setup,$uninstall,$desktop,$programs,$context,$exe,$guide)) {
+                Assert-Check (!(Test-Path -LiteralPath $entry)) "Failed first-install verification created $entry"
+            }
+        }
         Invoke-TestSetup $old.Path '01-install' ('/DIR="{0}" {1}' -f $app, $allOptions)
         Assert-Installed $old.Version $true
         Write-Host 'PASS  Initial install, Unicode destination, shortcuts, shell command and guide'
@@ -331,6 +345,17 @@ function Test-UpgradeLifecycle {
             }
         }
         Write-Host 'PASS  Upgrade refused locked program, guide, uninstaller, journal and shortcuts before writing'
+        foreach ($name in 'core','guide') {
+            Invoke-TestSetup $new.Path "01-invalid-$name" '/TASKS=startmenu /COMPONENTS=core,guide' -VerifyFailure $name
+            Assert-Installed $old.Version $true
+            foreach ($prior in $original.Keys) {
+                Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Failed verification changed $prior"
+            }
+            foreach ($field in $record.Keys) {
+                Assert-Check ((Get-RegValue $setup $field) -ceq $record[$field]) "Failed verification changed $field"
+            }
+        }
+        Write-Host 'PASS  Verification failures stopped setup before committing the installation or changing prior records'
         Invoke-TestSetup $new.Path '01-rollback' '/TASKS=startmenu /COMPONENTS=core' -LateFailure
         Assert-Installed $old.Version $true
         foreach ($prior in $original.Keys) {
@@ -667,6 +692,25 @@ function Test-LateShortcutLocks {
     Assert-TestAbsent
 }
 
+function Test-PendingGuideUninstall {
+    Assert-TestAbsent
+    $app = $customApp
+    $guide = Join-Path $app 'Guide.html'
+    try {
+        Invoke-TestSetup $new.Path '17-core-only' ('/DIR="{0}" /TASKS="" /COMPONENTS=core' -f $app)
+        Assert-Check (!(Test-Path -LiteralPath $guide) -and $null -eq (Get-RegValue $setup 'GuideSHA256')) 'Unexpected initial guide'
+        Invoke-TestSetup $new.Path '17-failed-addition' '/TASKS="" /COMPONENTS=core,guide' -GuideFailure
+        Assert-PlainPath $guide
+        $digest = (Get-FileHash -LiteralPath $guide).Hash
+        Assert-Check ((Get-RegValue $setup 'GuideSHA256') -eq $digest -and
+            (Get-RegValue $setup 'PendingGuideSHA256') -eq $digest) 'Guide rollback did not retain verified ownership'
+        Invoke-TestUninstall '17-direct-uninstall' { Assert-TestAbsent }
+        Write-Host 'PASS  Direct uninstall after a failed guide addition removed the file and both pending values'
+    } finally {
+        Remove-FailedTestInstall '99-cleanup-pending-guide'
+    }
+}
+
 function Assert-Menu([string]$Title, [string]$Icon) {
     Assert-Check ((Get-RegValue $context '') -ceq $Title -and (Get-RegValue $context 'Icon') -ceq $Icon -and
         (Get-RegValue "$context\command" '') -ceq ('"{0}" --inspect "%1"' -f $exe)) 'Unexpected change to Explorer menu'
@@ -768,6 +812,7 @@ try {
     Test-PendingShortcuts
     Test-EditedMenus
     Test-LateShortcutLocks
+    Test-PendingGuideUninstall
     Write-Host "PASS  Installer tests. Logs in $root"
 } finally {
     $env:TEMP, $env:TMP = $prior

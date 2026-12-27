@@ -392,5 +392,20 @@ int main() {
         assert(expected==tcp.rows);
     }
     std::puts("PASS: filtered index sizing and order for empty, clustered and broad matches");
+    // Match the second endpoint of just one PID. Both rows still contribute
+    // to the group, but other PIDs must not inflate the returned capacity.
+    for (unsigned i=0;i<burst.size();++i)burst[i].pid=10000+i%5000;
+    const auto groupsFor = [&](const wchar_t* term) {
+        return project(burst,term,0,-1,false,0,{},ViewKind::Groups);
+    };
+    const auto none=groupsFor(L"absent-name-xyz");
+    assert(none.processes==5000 && !none.groups.capacity());
+    const auto hit=groupsFor(L":51999");
+    assert(hit.processes==5000 && hit.groups.size()==1 && hit.groups.capacity()==1);
+    assert(hit.groups.front().total==2 && burst[hit.groups.front().first].pid==14999);
+    const auto everyGroup=groupsFor(L"");
+    assert(everyGroup.groups.size()==5000 && everyGroup.groups.capacity()==5000);
+    assert(std::find(everyGroup.groups.begin(),everyGroup.groups.end(),hit.groups.front())!=everyGroup.groups.end());
+    std::puts("PASS: group capacity follows matching PIDs, including a later endpoint match");
     std::puts("PASS: indexed rows, process views, search, counts, deterministic sorting and endpoints");
 }

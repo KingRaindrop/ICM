@@ -14,6 +14,7 @@ using std::to_wstring;
 constexpr int periods[]={1,2,5,10};
 enum Page { Connections, Processes, Rules, Settings };
 enum class PendingKind { RuleChange, Terminate, Viewer };
+enum class NoticeLevel { Normal, Cancelled, Failed, PauseFailed };
 enum Id {
     Nil=0, Nav=10, ToTray=20, Quit, Toggle, Refresh, Clear, Search, Prev, Next,
     DetailClose, ClipAddress, ClipPath, ClipRuleName, Terminate, Pause, Target, Program, Ip, ShowPid,
@@ -33,7 +34,8 @@ struct Window {
     WPARAM lastOpenRequest{};
     UINT_PTR noticeTimer{};
     ULONGLONG noticeDeadline{}, nextCountdown{},paintDeadline{};
-    bool importantJobNotice{},pendingEdit{};
+    NoticeLevel noticeLevel{};
+    bool pendingEdit{},writingEdit{};
     HFONT font{};
     int fontHeight{};
     HBRUSH editBrush{};
@@ -44,7 +46,7 @@ struct Window {
     float w=1180,h=746,scale=1,rail{},x{},span{};
     bool darkMode{},frozen{},hidden{},closing{},detail{},editing{},descending{},loading{},rulesDirty{};
     bool launching{},refreshFrozen{},fitRestoredRules{},projectionFailed{};
-    bool hiding{},reopen{};
+    bool hiding{},reopen{},deferredRestore{};
     wstring reopenPath;
     unsigned dialogSerial{};
     int accent=0,period=1,filter=0,sort=-1,offset{},capacity=1,hover{},pressed{},focus{},wheel{};
@@ -91,18 +93,20 @@ struct Window {
     void summaries();
     void filters(float y);
     void table(float y);
-    void row(int pos,Box r,bool recordHit=true);
+    void row(int pos,Box r,bool recordHit=true,ULONGLONG now=0);
     void dialog();
     void options();
     void badge(Box r,const wstring& title,Color text,Color bg);
     void avatar(const Connection& c,float left,float y,float size);
-    void notice(std::wstring_view text,bool important=false);
+    void notice(std::wstring_view text,NoticeLevel level=NoticeLevel::Normal);
     DWORD noticeWait(ULONGLONG now);
     DWORD paintWait(ULONGLONG now);
     DWORD countdownWait(ULONGLONG now);
     void copy(const wstring& s);
     void invalidate();
     void syncEdit();
+    void deferEdit();
+    bool writeEdit(const wstring& text);
     bool readEdit();
     void find();
     void theme();
@@ -117,10 +121,10 @@ struct Window {
     void hide();
     void resize();
     void choose(int id);
-    void go(Page newPage,const Connection* process=nullptr,wstring path={});
+    bool go(Page newPage,const Connection* process=nullptr,wstring path={});
     void activate(Op op);
     bool awaitingConfirmation() const;
-    bool finishLaunch(std::wstring_view why);
+    bool finishLaunch(std::wstring_view why,bool cancelled=false);
     void closeDialog();
     void checkJobs();
     void key(int vk);

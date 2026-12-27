@@ -5,6 +5,7 @@
 #include "../src/firewall.h"
 #include "../src/pause.h"
 #include "rule-fixture.h"
+#include "allocation-failure.h"
 #include <objbase.h>
 #include <shellapi.h>
 #ifdef NDEBUG
@@ -29,7 +30,8 @@ struct Fake {
     ULONGLONG deadline{};
     wstring args, prompt, errorTitle, errorBody;
     bool admin = true, accept = true, current = true, cancelElevation{}, modified{};
-    bool dialogError{}, disabled{}, toggleEnabled{}, hiddenDuplicate{};
+    bool dialogError{}, disabled{}, toggleEnabled{}, hiddenDuplicate{}, tokenError{};
+    bool failDetails{}, failRecheck{};
     PauseCase pause{};
     void (*onConfirm)(Connection&){};
     int scans{}, endpointChecks{}, duplicateAt{};
@@ -37,6 +39,7 @@ struct Fake {
 } fake;
 
 BOOL fakeToken(HANDLE, DWORD, PHANDLE token) {
+    if (fake.tokenError) return FALSE;
     *token = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     return *token != nullptr;
 }
@@ -64,6 +67,7 @@ int fakeDialog(HWND, const wchar_t* text, const wchar_t* title, UINT style) {
         fake.prompt = text;
         if (fake.dialogError) return 0;
         if (fake.accept && fake.onConfirm) fake.onConfirm(fake.row);
+        if (fake.failRecheck) denyAfter=0;
         return fake.accept ? IDYES : IDNO;
     }
     assert(!fake.started || fake.stopped == 1); // Never keep a filter while reporting an error.
@@ -154,7 +158,9 @@ std::vector<Rule> listRules(std::wstring&) {
     }
     if (fake.lists == fake.restrictedAt) item.customScope = true;
     if (fake.modified && fake.lists == 2) item.path = L"C:\\Other.exe";
-    return {item};
+    std::vector<Rule> result{item};
+    if (fake.failDetails) denyAfter=0;
+    return result;
 }
 std::wstring validateRule(const Rule&) { return {}; }
 std::wstring addRule(const Rule& r) {
@@ -208,7 +214,8 @@ int run(Op op, bool reselect = false) {
     assert(fake.row.path() == original.path);
     const auto submitted = input;
     if (reselect) fake.selectionDuringLaunch = &input;
-    assert(launchAction(nullptr, op, input, sampleGuid, job).empty());
+    bool cancelled=true;
+    assert(launchAction(nullptr, op, input, sampleGuid, job, cancelled).empty() && !cancelled);
     fake.selectionDuringLaunch = nullptr;
     assert(!reselect || input.remotePort != submitted.remotePort);
     assert(job.process && job.op == op && job.connection == submitted);
@@ -275,7 +282,8 @@ int main() {
         reset();
         fake.pause = status;
         const bool expired = status == PauseCase::Expiry;
-        assert(run(Op::Pause) == (expired ? 0 : 1) && fake.errors == !expired);
+        assert(run(Op::Pause) == (expired ? 0 : 1));
+        assert(fake.errors == (!expired && status != PauseCase::WaitError));
         assert(fake.started == (status != PauseCase::PreflightError) && fake.stopped == fake.started);
     }
     std::puts("PASS: pause preflight, shared deadline at readiness, cleanup and confirmation failures");
@@ -350,6 +358,26 @@ int main() {
     reset();
     assert(run(Op::Remove) == 0 && fake.removed == 1);
     const auto removeArgs = fake.args;
+    for (bool english : {false, true}) for (bool after : {false, true}) {
+        reset();
+        fake.failDetails = !after;
+        fake.failRecheck = after;
+        assert(dispatch(removeArgs, english) == 1 && denyAfter == -1);
+        assert(fake.confirmations == int(after) && fake.errors == 1 && !fake.removed);
+        assert(fake.errorTitle.find(english ? L"Removal incomplete" : L"操作未完成") != wstring::npos);
+        assert(fake.errorBody.find(english ? L"Not enough memory" : L"内存不足") != wstring::npos);
+        assert(fake.errorBody.find(original.path) == wstring::npos);
+    }
+    std::puts("PASS: 4 bilingual allocation failures before confirmation and during revalidation");
+    for (bool english : {false, true}) for (bool tokenError : {false, true}) {
+        reset();
+        fake.admin = false;
+        fake.tokenError = tokenError;
+        assert(dispatch(removeArgs, english) == 1 && fake.errors == 1);
+        assert(!fake.lists && !fake.confirmations && !fake.removed);
+        assert(fake.errorTitle.find(english ? L"Removal incomplete" : L"操作未完成") != wstring::npos);
+        assert(fake.errorBody.find(english ? L"administrator" : L"管理员") != wstring::npos);
+    }
     reset();
     fake.dialogError = true;
     assert(dispatch(removeArgs, true) == 1 && fake.errors == 1 && !fake.removed);
@@ -418,10 +446,11 @@ int main() {
     assert(dispatch(args + L" extra") == 1 && !fake.confirmations);
     Job job{};
     fake.cancelElevation = true;
-    assert(!launchAction(nullptr, Op::Pause, fake.row, sampleGuid, job).empty());
+    bool cancelled=false;
+    assert(!launchAction(nullptr, Op::Pause, fake.row, sampleGuid, job, cancelled).empty() && cancelled);
     assert(!job.process && !job.ready && !job.stop);
     fake.cancelElevation = false;
     fake.row.local = L"127.0.0.1 --manage 1";
-    assert(!launchAction(nullptr, Op::Terminate, fake.row, sampleGuid, job).empty() && fake.args.empty());
+    assert(!launchAction(nullptr, Op::Terminate, fake.row, sampleGuid, job, cancelled).empty() && !cancelled && fake.args.empty());
     std::puts("PASS: simulated helper requests, confirmation, scope, stale data and pause signalling");
 }

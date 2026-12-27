@@ -287,13 +287,56 @@ function New-PortableArchive([string]$Path, [string]$Executable) {
     } finally { $archive.Dispose() }
 }
 
-function Get-OldReleasePackages {
-    # Only exact versioned ICM package names in this dist directory.
+function Get-OldReleasePackages([string]$ManifestHash) {
+    # A matching filename alone is not proof of a previous ICM build.
+    # Read the manifest pinned at transaction start before it is replaced.
     $pattern = '\AICM-(?:Setup-(?<v>[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})-x64\.exe|Portable-(?<v>[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})-x64\.zip)\z'
+    $known = @{}
+    if ($ManifestHash) {
+        $manifest = Join-Path $dist 'SHA256SUMS.txt'
+        try {
+            Assert-ICMReleaseItem $manifest
+            $stream = [IO.File]::OpenRead($manifest)
+            try {
+                if ($stream.Length -gt 1024 -or (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $ManifestHash) {
+                    throw 'Oversized or changed previous manifest'
+                }
+                $stream.Position = 0
+                $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false)
+                try {
+                    $prior = $null
+                    while ($null -ne ($line = $reader.ReadLine())) {
+                        if ($line -cnotmatch '\A([0-9a-fA-F]{64})  (.+)\z') { throw 'Malformed manifest entry' }
+                        $hash = $Matches[1]
+                        $name = $Matches[2]
+                        if ($name -cne 'ICM.exe') {
+                            if ($name -cnotmatch $pattern -or !(Test-ICMReleaseVersion $Matches.v) -or
+                                ($prior -and $prior -cne $Matches.v)) {
+                                throw 'Unexpected name or mixed versions'
+                            }
+                            $prior = $Matches.v
+                        }
+                        if ($known.ContainsKey($name)) { throw 'Duplicate manifest entry' }
+                        $known[$name] = $hash
+                    }
+                    if ($known.Count -ne 3) { throw 'Incomplete previous manifest' }
+                } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+        } catch {
+            Write-Warning "Keeping old packages. Cannot verify $manifest. $_"
+            return
+        }
+    }
     foreach ($item in Get-ChildItem -LiteralPath $dist -File) {
         if ($item.DirectoryName -eq $dist -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            $item.Name -cmatch $pattern -and [version]$Matches.v -lt [version]$version) {
-            try { $oldPackages[$item.FullName] = Get-ICMReleaseHash $item.FullName }
+            $item.Name -cmatch $pattern -and (Test-ICMReleaseVersion $Matches.v) -and
+            [version]$Matches.v -lt [version]$version) {
+            try {
+                $expected = $known[$item.Name]
+                if ($expected -and (Get-ICMReleaseHash $item.FullName) -eq $expected) {
+                    $oldPackages[$item.FullName] = $expected
+                } else { Write-Warning "Keeping previous package without a matching manifest entry: $($item.FullName)" }
+            }
             catch { Write-Warning "Keeping previous package $($item.FullName). $_" }
         }
     }
@@ -377,17 +420,16 @@ try {
         Write-Host "Low integrity workspace. Using the per-user Downloads folder for this release: $dist"
     }
     $version = (Get-Content -Raw -LiteralPath (Join-Path $root 'VERSION')).Trim()
-    if ($version -cnotmatch '\A(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\z' -or
-        ([version]$version).Major -gt 65535 -or ([version]$version).Minor -gt 65535 -or ([version]$version).Build -gt 65535) {
+    if (!(Test-ICMReleaseVersion $version)) {
         throw 'VERSION must be X.Y.Z with each part in 0..65535'
     }
     $env:ICM_TEST_TAG = $null
     $env:ICM_VERSION = $version
     $oldPackages = @{}
     Publish-ICMRelease -Directory $dist -Version $version -Prepare {
-        param($stage, $products, $created)
+        param($stage, $products, $created, $previousManifest)
         Assert-ICMReleaseLabel $stage
-        if (!$StageOnly) { Get-OldReleasePackages }
+        if (!$StageOnly) { Get-OldReleasePackages $previousManifest }
         $iscc = Find-Compiler
         Build-ICMReleaseProducts
         $archiveName = "ICM-Portable-$version-x64.zip"

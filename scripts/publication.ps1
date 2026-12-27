@@ -1,5 +1,11 @@
 #requires -Version 5.1
 # Both release.ps1 and the offline failure tests use this publication path.
+function Test-ICMReleaseVersion([string]$Value) {
+    if ($Value -cnotmatch '\A(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\z') { return $false }
+    $parts = [version]$Value
+    return $parts.Major -le 65535 -and $parts.Minor -le 65535 -and $parts.Build -le 65535
+}
+
 function Assert-ICMReleaseItem([string]$Path, [switch]$Directory) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if ($item.PSIsContainer -ne $Directory.IsPresent -or
@@ -97,10 +103,40 @@ function Remove-ICMUnchangedFile([string]$Path, [string]$ExpectedHash) {
     }
 }
 
+function Restore-ICMReleaseBackup($Entry, [string]$Stage, [switch]$Replace) {
+    # Claim the actual occupant of .old under a single-use name. A writer
+    # may have replaced it after the initial rollback check.
+    $source = [IO.Path]::Combine($Stage, [guid]::NewGuid().ToString('N'))
+    [IO.File]::Move($Entry.Backup, $source)
+    try {
+        if ((Get-ICMReleaseHash $source) -ne $Entry.Original -or (Test-Path -LiteralPath $Entry.Backup)) {
+            throw "Backup changed during rollback: $($Entry.Backup)"
+        }
+        if ($Replace) {
+            # Incoming may also have reappeared after its check.
+            $capture = [IO.Path]::Combine($Stage, [guid]::NewGuid().ToString('N'))
+            [IO.File]::Replace($source, $Entry.Target, $capture)
+            [IO.File]::Move($capture, $Entry.Incoming)
+        } else {
+            [IO.File]::Move($source, $Entry.Target)
+        }
+        if ((Get-ICMReleaseHash $Entry.Target) -ne $Entry.Original) {
+            throw "Restored output changed during rollback: $($Entry.Target)"
+        }
+    } catch {
+        # Do not overwrite a second arrival. The caller retains this stage.
+        if (Test-Path -LiteralPath $source) {
+            try { [IO.File]::Move($source, $Entry.Backup) }
+            catch { Write-Warning "Keeping recovery file $source. $_" }
+        }
+        throw
+    }
+}
+
 function Publish-ICMRelease {
     param(
         [Parameter(Mandatory)][string]$Directory,
-        [Parameter(Mandatory)][ValidatePattern('\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z')][string]$Version,
+        [Parameter(Mandatory)][ValidateScript({ Test-ICMReleaseVersion $_ })][string]$Version,
         [Parameter(Mandatory)][scriptblock]$Prepare,
         [Parameter(Mandatory)][scriptblock]$Verify,
         [scriptblock]$AfterCommit
@@ -134,7 +170,7 @@ function Invoke-ICMReleaseTransaction($Directory, $Version, $Prepare, $Verify) {
         Assert-ICMReleaseItem $stage -Directory
         # Prepare records files as they are created, so partial failures
         # never authorize deletion of a stranger's file by name alone.
-        & $Prepare $stage $products $candidates
+        & $Prepare $stage $products $candidates $originals['SHA256SUMS.txt']
         foreach ($name in $names) {
             if (!$candidates.ContainsKey($name)) { throw "Unregistered staged file: $name" }
             if (!$candidates[$name]) { throw "Missing staged file: $name" }
@@ -172,28 +208,53 @@ function Invoke-ICMReleaseTransaction($Directory, $Version, $Prepare, $Verify) {
                 Original = $originals[$name]
             }
             $journal.Push($change)
-            if ($exists) { [IO.File]::Replace($incoming, $target, $backup) }
+            if ($exists) {
+                # Replace silently overwrites its backup. Capture under an
+                # unpublished, single-use name, then claim .old by a Move
+                # that cannot overwrite a competing file, even after checks.
+                $change.Backup = [IO.Path]::Combine($stage, [guid]::NewGuid().ToString('N'))
+                [IO.File]::Replace($incoming, $target, $change.Backup)
+            }
             else { [IO.File]::Move($incoming, $target) }
             $change.Completed = $true
             if ($exists) {
                 # Replace captures the actual previous bytes, including any
                 # write between our last check and the Windows rename.
-                $change.Original = Get-ICMReleaseHash $backup
+                $change.Original = Get-ICMReleaseHash $change.Backup
                 if ($change.Original -ne $originals[$name]) {
                     $preserve = $true
                     throw "Output changed externally during replacement: $target"
                 }
+                try { [IO.File]::Move($change.Backup, $backup) }
+                catch { $preserve = $true; throw }
+                $change.Backup = $backup
             }
         }
         & $Verify $Directory
-        foreach ($entry in $journal) {
-            if ((Get-ICMReleaseHash $entry.Target) -ne $entry.Hash -or
-                ($entry.Existing -and (Get-ICMReleaseHash $entry.Backup) -ne $entry.Original)) {
-                $preserve = $true
-                throw "Output or backup changed externally during verification: $($entry.Target)"
+        # Pin every output and original together through the commit decision.
+        # The project lock alone cannot exclude unrelated writers. Release
+        # these readers before either rollback or removal of the backups.
+        $readers = [Collections.Generic.List[IO.FileStream]]::new()
+        try {
+            foreach ($entry in $journal) {
+                Assert-ICMReleaseItem $entry.Target
+                $readers.Add([IO.File]::OpenRead($entry.Target))
+                if ($entry.Existing) {
+                    Assert-ICMReleaseItem $entry.Backup
+                    $readers.Add([IO.File]::OpenRead($entry.Backup))
+                }
             }
+            foreach ($entry in $journal) {
+                if ((Get-ICMReleaseHash $entry.Target) -ne $entry.Hash -or
+                    ($entry.Existing -and (Get-ICMReleaseHash $entry.Backup) -ne $entry.Original)) {
+                    $preserve = $true
+                    throw "Output or backup changed externally during verification: $($entry.Target)"
+                }
+            }
+            $committed = $true
+        } finally {
+            foreach ($reader in $readers) { $reader.Dispose() }
         }
-        $committed = $true
     } catch {
         $failure = $_
         foreach ($entry in $journal) {
@@ -221,7 +282,7 @@ function Invoke-ICMReleaseTransaction($Directory, $Version, $Prepare, $Verify) {
                         throw "Output changed externally. Preserving $($entry.Target)"
                     }
                     if ($entry.Existing) {
-                        [IO.File]::Replace($entry.Backup, $entry.Target, $entry.Incoming)
+                        Restore-ICMReleaseBackup $entry $stage -Replace
                     } else {
                         [IO.File]::Move($entry.Target, $entry.Incoming)
                     }
@@ -231,7 +292,7 @@ function Invoke-ICMReleaseTransaction($Directory, $Version, $Prepare, $Verify) {
                 } elseif ($entry.Completed) {
                     throw "Output removed externally. Preserving recovery files for $($entry.Target)"
                 } elseif ($entry.Existing) {
-                    [IO.File]::Move($entry.Backup, $entry.Target)
+                    Restore-ICMReleaseBackup $entry $stage
                 }
             } catch {
                 $preserve = $true

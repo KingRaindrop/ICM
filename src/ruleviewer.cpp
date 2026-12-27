@@ -3,13 +3,15 @@
 #include "firewall.h"
 
 #include <commctrl.h>
+#include <new>
 #include <shellapi.h>
 
 namespace icm {
 using std::wstring;
 using std::to_wstring;
 
-wstring openRuleViewer(HWND owner, HANDLE& process) {
+wstring openRuleViewer(HWND owner, HANDLE& process, bool& cancelled) {
+    cancelled = false;
     if (process) return L"已有操作正在处理。";
     wstring path(32768, L'\0');
     DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -22,15 +24,17 @@ wstring openRuleViewer(HWND owner, HANDLE& process) {
     launch.lpFile = path.c_str();
     launch.lpParameters = L"--rules";
     launch.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&launch) || !launch.hProcess) {
-        if (GetLastError() == ERROR_CANCELLED) return L"已取消管理员授权。";
+    const auto started = ShellExecuteExW(&launch);
+    if (!started || !launch.hProcess) {
+        cancelled = !started && GetLastError() == ERROR_CANCELLED;
+        if (cancelled) return L"已取消管理员授权。";
         return L"无法启动管理员规则查看器。";
     }
     process = launch.hProcess;
     return {};
 }
 
-int runRuleViewer(bool english) {
+int runRuleViewer(bool english) try {
     auto txt = [english](const wchar_t* zh, const wchar_t* en) { return english ? en : zh; };
     const auto title = txt(L"ICM · 持久拦截规则", L"ICM · Persistent blocks");
     constexpr int previous = 101, next = 102, remove = 103;
@@ -41,9 +45,8 @@ int runRuleViewer(bool english) {
     std::size_t index{};
     while (error.empty()) {
         if (rules.empty()) {
-            MessageBoxW(nullptr, txt(L"目前没有 ICM 创建的持久拦截规则。", L"ICM has no persistent rules to display."), title,
-                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
-            return 0;
+            return MessageBoxW(nullptr, txt(L"目前没有 ICM 创建的持久拦截规则。", L"ICM has no persistent rules to display."), title,
+                               MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) ? 0 : 1;
         }
         if (index >= rules.size()) index = rules.size() - 1;
         const auto& rule = rules[index];
@@ -120,6 +123,12 @@ int runRuleViewer(bool english) {
     }
     if (english) error = L"ICM could not read or display the firewall rules. Check access and try again.";
     MessageBoxW(nullptr, error.c_str(), title, MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    return 1;
+} catch (const std::bad_alloc&) {
+    MessageBoxW(nullptr, english ? L"Not enough memory to display the firewall rules. Try again later."
+                                 : L"内存不足，无法显示防火墙规则，请稍后重试。",
+                english ? L"ICM · Persistent blocks" : L"ICM · 持久拦截规则",
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
     return 1;
 }
 } // namespace icm

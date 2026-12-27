@@ -25,8 +25,10 @@ inline ULONGLONG pauseClockMs() {
 // Read only after the ready event. Zero means the countdown is unavailable.
 ULONGLONG readPauseDeadline(const Job& job);
 
-std::wstring launchAction(HWND owner, Op op, const Connection& c, const std::wstring& ruleId, Job& job);
-// Exit codes: 0 completed, 1 reported error, 2 cancelled.
+// A declined elevation request is not a management failure.
+std::wstring launchAction(HWND owner, Op op, const Connection& c, const std::wstring& ruleId,
+                          Job& job, bool& cancelled);
+// Exit codes: 0 completed, 1 error (reported by the controller after pause readiness), 2 cancelled.
 int manage(int argc, wchar_t** argv, bool english = false);
 
 } // namespace icm

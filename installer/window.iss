@@ -283,11 +283,24 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep=ssInstall then begin
     Installing := True;
-    BeginUpdate;
     Started := Clock;
     LastPct := -1;
+    BeginUpdate;
+    PublishFile(PriorProgram);
+    VerifyCore;
+    if WizardIsComponentSelected('guide') then begin
+      PublishFile(PriorGuide);
+      VerifyGuide;
+    end;
+    { The guide may have taken time to copy. Recheck both identities
+      before letting Inno write the uninstall, task and component records. }
+    if ((PriorProgram.VerifiedStamp<>'') and (FileStamp(PriorProgram.Path)<>PriorProgram.VerifiedStamp)) or
+       ((PriorGuide.VerifiedStamp<>'') and (FileStamp(PriorGuide.Path)<>PriorGuide.VerifiedStamp)) then
+      RaiseException(CustomMessage('CoreError'));
+    FilesVerified := True;
   end;
   if CurStep=ssPostInstall then begin
+    if not FilesVerified then RaiseException(CustomMessage('CoreError'));
     Completed := True;
     ReconcileOptions;
     Phase.Caption := LocalText('正在完成安装','Finishing installation');

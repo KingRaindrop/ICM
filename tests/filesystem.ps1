@@ -54,7 +54,12 @@ function Get-TestUninstaller {
     $path
 }
 
-function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,guide', [switch]$Reject, [switch]$RejectFolder, [switch]$Blocked, [int]$LateFailure = 0, [switch]$GuideBusy) {
+function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,guide', [switch]$Reject, [switch]$RejectFolder, [switch]$Blocked, [int]$LateFailure = 0, [switch]$GuideBusy,
+                         [ValidateSet('core','guide')][string]$VerifyFailure,
+                         [ValidatePattern('\A(published|stage|backup)-(ICM\.exe|Guide\.html)\z')][string]$CopyLock,
+                         [ValidateSet('ICM.exe','Guide.html','incoming')][string]$SwapCopy,
+                         [ValidateSet('ICM.exe','Guide.html')][string]$ShortLock,
+                         [ValidateSet('ICM.exe','Guide.html','short')][string]$BusyFile) {
     Assert-PlainPath $root
     Assert-PlainPath $tempDir
     Assert-PlainPath $app
@@ -71,21 +76,55 @@ function Invoke-FileTest([string]$Stage, $Package, [string]$Components = 'core,g
         $flags += ' /SP- /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /DIR="{0}" /TASKS=""' -f $app
         if ($Components) { $flags += " /COMPONENTS=$Components" }
         if ($LateFailure) { $flags += " /ICMLockAfterCore=$LateFailure" }
+        if ($VerifyFailure) { $flags += " /ICMVerifyFailure=$VerifyFailure" }
+        if ($CopyLock) { $flags += " /ICMTestLockCopy=$CopyLock" }
+        if ($SwapCopy) { $flags += " /ICMTestSwapCopy=$SwapCopy" }
+        if ($ShortLock) { $flags += " /ICMTestShortLock=$ShortLock" }
         if ($GuideBusy) { $flags += ' /ICMGuideBusy=1' }
     } else {
         $path = Get-TestUninstaller
         $uninstallHash = (Get-FileHash -LiteralPath $path).Hash
+        if ($BusyFile) { $flags += " /ICMTestBusyFile=$BusyFile" }
     }
     $proc = Start-Process -FilePath $path -ArgumentList $flags -WorkingDirectory $root -WindowStyle Hidden -Wait -PassThru
     try { $code = $proc.ExitCode } finally { $proc.Dispose() }
     if (!$Package -and $code -eq 0) {Clear-ICMTestTemp $tempDir $uninstallHash}
-    if ($LateFailure) {
+    if ($BusyFile) {
         $detail = Get-Content -LiteralPath $log -Raw
-        $expected = if ($LateFailure -eq 1) { 'ICM restored previous ICM.exe' } else { 'ICM retained verified digest for retry: ICM.exe' }
+        $targets = if ($BusyFile -eq 'short') { 'ICM.exe','Guide.html' } else { $BusyFile }
+        foreach ($target in $targets) {
+            Assert-Check ($detail.Contains("ICM test lock acquired during uninstall: $target")) "Missing late lock in $Stage"
+        }
+        if ($Blocked) { Assert-Check ($detail -match 'Unable to delete the installed file:') 'Expected removal retries to fail' }
+    }
+    if ($ShortLock) {
+        $detail = Get-Content -LiteralPath $log -Raw
+        foreach ($step in 'stage copy','publish') {
+            Assert-Check ($detail.Contains("ICM $step failed: $ShortLock attempt 1 error ")) "Missing $step lock in $Stage"
+        }
+    }
+    if ($VerifyFailure -or $LateFailure -eq 7 -or $CopyLock -or $SwapCopy) {
+        $detail = Get-Content -LiteralPath $log -Raw
+        $expected = if ($VerifyFailure) { "ICM test verification failure: $VerifyFailure" }
+                    elseif ($CopyLock) { "ICM test copy lock: $CopyLock" }
+                    elseif ($SwapCopy) { "ICM test identical replacement: $SwapCopy" }
+                    else { 'ICM retained interrupted file:' }
+        Assert-Check ($code -ne 0 -and $detail.Contains($expected) -and
+            !$detail.Contains('Installation process succeeded')) "Expected fatal copy error in $Stage (exit $code). See $log"
+        Write-Host "PASS  $Stage stopped before committing installation state (exit $code)"
+    } elseif ($LateFailure) {
+        $detail = Get-Content -LiteralPath $log -Raw
+        $expected = if ($LateFailure -in 1,5) { 'ICM restored previous ICM.exe' }
+                    elseif ($LateFailure -eq 6) { 'ICM retained verified digest for retry: Guide.html' }
+                    else { 'ICM retained verified digest for retry: ICM.exe' }
         Assert-Check ($code -ne 0 -and $detail -match 'ICM test lock acquired after core replacement' -and
             $detail -match 'Rolling back changes' -and $detail -match $expected) "Expected a rollback after replacing the core (exit $code). See $log"
-        if ($LateFailure -eq 3) {
+        if ($LateFailure -in 3,6) {
             Assert-Check ($detail -match 'ICM retained post-copy identity during sharing violation') 'Exclusive read lock was not exercised'
+        }
+        if ($LateFailure -in 4,5) {
+            $failures = if ($LateFailure -eq 4) { 4 } else { 1 }
+            Assert-Check ([regex]::Matches($detail,'Cannot restore file:').Count -eq $failures) 'Backup read retry count mismatch'
         }
         Write-Host "PASS  $Stage handled the post-write error with exit code $code"
     } elseif ($Blocked) {
@@ -182,7 +221,8 @@ function Test-OccupiedTarget([string]$Stage, [string]$Target, [string]$Kind) {
             New-Fixture $fixture $token
         } else {
             $fixture = $Target
-            if ($Kind -eq 'other-product') { [IO.File]::Copy($exe, $Target, $false) }
+            if ($Kind -eq 'identical') { [IO.File]::Copy($saved, $Target, $false) }
+            elseif ($Kind -eq 'other-product') { [IO.File]::Copy($exe, $Target, $false) }
             else { New-Fixture $fixture $token }
         }
         $expected = (Get-FileHash -LiteralPath $fixture).Hash
@@ -254,6 +294,107 @@ try {
     [IO.File]::Delete($marker)
     Write-Host 'PASS  Fresh install rejected a nonempty directory and preserved its contents'
 
+    foreach ($name in 'core','guide') {
+        Invoke-FileTest "00-invalid-$name" $new -VerifyFailure $name
+        Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) 'Failed verification left a partial install'
+    }
+    Invoke-FileTest '00-interrupted' $new -LateFailure 7
+    Assert-PlainPath $exe
+    Assert-Check (@(Get-ChildItem -LiteralPath $app -Force).Count -eq 1) 'Unexpected first-install state'
+    Test-OccupiedTarget '00-interrupted-changed' $exe 'text'
+    Test-OccupiedTarget '00-interrupted-identical' $exe 'identical'
+    New-Fixture $marker $token
+    Invoke-FileTest '00-interrupted-occupied' $new -RejectFolder
+    Assert-Marker
+    [IO.File]::Delete($marker)
+    Invoke-FileTest '00-interrupted-retry' $new
+    $installed = $true
+    Assert-Contents $new.Version $true
+    $published = @{'ICM.exe' = (Get-FileHash -LiteralPath $exe).Hash
+                   'Guide.html' = (Get-FileHash -LiteralPath $guide).Hash}
+    Invoke-FileTest '00-interrupted-remove' $null
+    $installed = $false
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) 'Interrupted install recovery left artifacts'
+    Write-Host 'PASS  First-install retry required the original file identity, content and no unrelated files'
+
+    foreach ($payload in 'ICM.exe','Guide.html') {
+        Invoke-FileTest "00-swap-$payload" $new -SwapCopy $payload
+        $replacement = Join-Path $app $payload
+        Assert-PlainPath $replacement
+        Assert-Check (@(Get-ChildItem -LiteralPath $app -Force).Count -eq 1 -and
+            (Get-FileHash -LiteralPath $replacement).Hash -eq $published[$payload] -and
+            !(Test-Path -LiteralPath "$app.pending.ini")) "Setup claimed a replacement $payload"
+        [IO.File]::Move($replacement,(Join-Path $root "00-swap-$payload.saved"))
+        foreach ($step in 'published','stage') {
+            $name = "$step-$payload"
+            Invoke-FileTest "00-$name" $new -CopyLock $name
+            $left = @(Get-ChildItem -LiteralPath $app -Force)
+            $pattern = if ($step -eq 'published') { $payload } else { "$payload.is-*.tmp" }
+            Assert-Check ($left.Count -eq 1 -and $left[0].Name -clike $pattern -and
+                (Test-Path -LiteralPath "$app.pending.ini")) "Missing interrupted $name record"
+            # A replacement with the exact same bytes still belongs to the user.
+            Test-OccupiedTarget "00-$name-identical" $left[0].FullName 'identical'
+            Invoke-FileTest "00-$name-retry" $new
+            $installed = $true
+            Assert-Contents $new.Version $true
+            Assert-Check (!(Test-Path -LiteralPath "$app.pending.ini")) "Stale interrupted $name record"
+            Invoke-FileTest "00-$name-remove" $null
+            $installed = $false
+            Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) "Interrupted $name left artifacts"
+        }
+        Invoke-FileTest "00-backup-$payload-install" $old
+        $installed = $true
+        $originalHash = (Get-FileHash -LiteralPath (Join-Path $app $payload)).Hash
+        Invoke-FileTest "00-backup-$payload" $new -CopyLock "backup-$payload"
+        Assert-Contents $old.Version $true
+        $bak = @(Get-ChildItem -LiteralPath $app -File -Force -Filter "$payload.is-*.tmp.bak")
+        Assert-Check ($bak.Count -eq 1 -and (Get-FileHash -LiteralPath $bak[0].FullName).Hash -eq $originalHash -and
+            [IO.File]::ReadAllText($ini).Contains($bak[0].Name)) "Missing $payload pre-verification backup"
+        Invoke-FileTest "00-backup-$payload-retry" $new
+        Assert-Contents $new.Version $true
+        Assert-Check (!(Test-Path -LiteralPath $bak[0].FullName) -and
+            [IO.File]::ReadAllText($ini) -notmatch 'PendingBackups=') "Uncleared $payload backup"
+        Invoke-FileTest "00-backup-$payload-remove" $null
+        $installed = $false
+        Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) "Locked $payload backup prevented reinstall"
+    }
+    Write-Host 'PASS  Published files, staging copies and backups recover after exclusive locks on either payload'
+
+    Invoke-FileTest '00-swap-upgrade-install' $old
+    $installed = $true
+    Invoke-FileTest '00-swap-upgrade' $new -SwapCopy 'ICM.exe'
+    Assert-Contents $old.Version $true
+    $saved = @(Get-ChildItem -LiteralPath $app -Force -File -Filter 'ICM.exe.*.unverified')
+    Assert-Check ($saved.Count -eq 1 -and (Get-FileHash -LiteralPath $saved[0].FullName).Hash -eq $published['ICM.exe']) 'Rollback lost the replacement program'
+    [IO.File]::Move($saved[0].FullName,(Join-Path $root '00-swap-upgrade.saved'))
+    Invoke-FileTest '00-swap-upgrade-remove' $null
+    $installed = $false
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) 'Rollback left unexpected files'
+    Write-Host 'PASS  Identical replacements survived failed first installs and upgrade rollback'
+
+    Invoke-FileTest '00-short-install' $old
+    $installed = $true
+    Invoke-FileTest '00-short-replaced' $new -ShortLock 'ICM.exe' -SwapCopy 'ICM.exe'
+    Assert-Contents $old.Version $true
+    $originalHash = (Get-FileHash -LiteralPath $exe).Hash
+    $installed = $false
+    Invoke-FileTest '00-short-incoming' $new -ShortLock 'ICM.exe' -SwapCopy 'incoming'
+    $bak = @(Get-ChildItem -LiteralPath $app -File -Force -Filter 'ICM.exe.is-*.tmp.bak')
+    Assert-Check ($bak.Count -eq 1 -and (Get-FileHash -LiteralPath $bak[0].FullName).Hash -eq $originalHash -and
+        (Get-FileHash -LiteralPath $exe).Hash -eq $published['ICM.exe']) 'Lost a competing copy or the previous backup'
+    [IO.File]::Move($exe,(Join-Path $root '00-short-incoming.saved'))
+    [IO.File]::Move($bak[0].FullName,$exe)
+    Assert-Contents $old.Version $true
+    $installed = $true
+    Invoke-FileTest '00-short-upgrade' $new -ShortLock 'ICM.exe'
+    Assert-Contents $new.Version $true
+    Invoke-FileTest '00-short-repair' $new -ShortLock 'Guide.html'
+    Assert-Contents $new.Version $true
+    Invoke-FileTest '00-short-remove' $null
+    $installed = $false
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) 'Transient lock left unexpected files'
+    Write-Host 'PASS  Transient copy and rename locks retried both payloads and refused a replaced destination'
+
     Invoke-FileTest '01-install' $old
     $installed = $true
     Assert-Contents $old.Version $true
@@ -311,6 +452,15 @@ try {
         Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Locked journal uninstall changed $prior"
     }
     Write-Host 'PASS  Locked journal prevented uninstall and preserved all five files'
+    foreach ($name in 'core','guide') {
+        Invoke-FileTest "01-invalid-$name" $new -VerifyFailure $name
+        Assert-Contents $old.Version $true
+        Assert-Marker
+        foreach ($prior in $original.Keys) {
+            Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Failed verification changed $prior"
+        }
+        Assert-Check (!(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Failed verification left an obsolete backup'
+    }
     # Inno may reorder entries when undoing an update to a subset of the keys.
     $priorValues = ([IO.File]::ReadAllLines($ini) | Sort-Object) -join '|'
     Invoke-FileTest '01-rollback' $new 'core' -LateFailure 1
@@ -321,6 +471,10 @@ try {
         Assert-Check ((Get-FileHash -LiteralPath $prior).Hash -eq $original[$prior]) "Rollback changed $prior"
     }
     Assert-Check (!(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Rollback left a backup'
+    Invoke-FileTest '01-short-backup-lock' $new 'core' -LateFailure 5
+    Assert-Contents $old.Version $true
+    Assert-Check ((Get-FileHash -LiteralPath $exe).Hash -eq $original[$exe] -and
+        !(Get-ChildItem -LiteralPath $app -Force -Filter '*.bak')) 'Temporary backup lock prevented a clean rollback'
     Invoke-FileTest '01-busy-rollback' $new -LateFailure 2
     Assert-PlainPath $exe
     Assert-Check ([IO.File]::ReadAllText($ini) -match (Get-FileHash -LiteralPath $exe).Hash) 'Busy rollback lost track of the current image'
@@ -454,6 +608,85 @@ try {
     Invoke-FileTest '06-exclusive-remove' $null
     $installed = $false
     Write-Host 'PASS  An exclusive rollback lock retained only the verified update identity and a retry succeeded'
+
+    Invoke-FileTest '06-late-install' $new
+    $installed = $true
+    $rec = @{}
+    $remover = Get-TestUninstaller
+    foreach ($file in @($exe,$ini,$remover,[IO.Path]::ChangeExtension($remover,'.dat'))) {
+        $rec[$file] = (Get-FileHash -LiteralPath $file).Hash
+    }
+    foreach ($name in 'Guide.html','ICM.exe') {
+        Invoke-FileTest "06-late-uninstall-$name" $null -BusyFile $name -Blocked
+        foreach ($file in $rec.Keys) {
+            Assert-PlainPath $file
+            Assert-Check ((Get-FileHash -LiteralPath $file).Hash -eq $rec[$file]) "Aborted uninstall changed $file"
+        }
+        Assert-PlainPath (Join-Path $app $name)
+    }
+    Invoke-FileTest '06-late-repair' $new
+    Assert-Contents $new.Version $true
+    Invoke-FileTest '06-short-remove' $null -BusyFile short
+    $installed = $false
+    Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) 'Uninstall retry left an occupied directory'
+    Write-Host 'PASS  Late guide and core locks preserved repair and uninstall, transient locks cleared on retry'
+
+    foreach ($failure in 'backup','missing','guide') {
+        $mode = @{backup=4;missing=3;guide=6}[$failure]
+        $components = if ($failure -eq 'guide') { 'core' } else { 'core,guide' }
+        Invoke-FileTest "06-$failure-install" $old $components
+        $installed = $true
+        Assert-Contents $old.Version ($failure -ne 'guide')
+        Assert-Check ((Get-FileHash -LiteralPath $exe).Hash -eq $original[$exe]) 'Unexpected old executable'
+        if ($failure -eq 'missing') { [IO.File]::Delete($exe) }
+        Invoke-FileTest "06-$failure-rollback" $new -LateFailure $mode
+        $state = [IO.File]::ReadAllText($ini)
+        if ($failure -eq 'guide') {
+            Assert-Check ($state -match "(?im)^PendingGuideSHA256=$($before[$guide])\s*$" -and
+                $state -match '(?im)^Components=core\s*$') 'Failed addition did not leave a pending guide'
+        } else {
+            Assert-PlainPath $exe
+            Assert-Check ((Get-FileHash -LiteralPath $exe).Hash -eq $before[$exe] -and
+                $state -match "(?im)^CoreSHA256=$($before[$exe])\s*$") 'Pending executable identity missing'
+            Test-ReplacedCore "06-$failure-foreign" $new
+        }
+        if ($failure -eq 'backup') {
+            $bak = @(Get-ChildItem -LiteralPath $app -Force -Filter 'ICM.exe.*.bak')
+            Assert-Check ($bak.Count -eq 1) 'Expected a retained previous backup'
+            Assert-PlainPath $bak[0].FullName
+            Assert-Check ((Get-FileHash -LiteralPath $bak[0].FullName).Hash -eq $original[$exe]) 'Previous backup modified'
+            Assert-Check ($state.Contains('PendingBackups=') -and $state.Contains($bak[0].Name)) 'Missing backup identity'
+            Invoke-FileTest '06-backup-interrupted-again' $new -VerifyFailure guide
+            Assert-PlainPath $bak[0].FullName
+        }
+        Invoke-FileTest "06-$failure-retry" $new $components
+        Assert-Contents $new.Version ($failure -ne 'guide')
+        if ($failure -eq 'backup') {
+            Assert-Check (!(Test-Path -LiteralPath $bak[0].FullName) -and
+                [IO.File]::ReadAllText($ini) -notmatch 'PendingBackups=') 'Successful retry left the verified backup'
+        }
+        Invoke-FileTest "06-$failure-remove" $null
+        $installed = $false
+        Assert-Check (!(Get-ChildItem -LiteralPath $app -Force)) "Unexpected leftovers after $failure"
+        Write-Host "PASS  Failed update under a persistent $failure lock recovered without adopting foreign content"
+    }
+
+    Invoke-FileTest '06-backup-reinstall' $old
+    $installed = $true
+    Invoke-FileTest '06-backup-edit-lock' $new -LateFailure 4
+    $bak = @(Get-ChildItem -LiteralPath $app -Force -Filter 'ICM.exe.*.bak')
+    Assert-Check ($bak.Count -eq 1) 'Expected a retained backup for the modified-file case'
+    $changed = $bak[0].FullName
+    Assert-PlainPath $changed
+    [IO.File]::Delete($changed)
+    New-Fixture $changed $token
+    Invoke-FileTest '06-backup-edit-retry' $new
+    Invoke-FileTest '06-backup-edit-remove' $null
+    $installed = $false
+    Assert-PlainPath $changed
+    Assert-Check ([IO.File]::ReadAllText($changed) -ceq $token) 'Changed backup was treated as owned'
+    [IO.File]::Delete($changed)
+    Write-Host 'PASS  Same-directory reinstall succeeded and an edited backup survived repair and uninstall'
 
     # The user can place a copy of the public guide next to a core-only install.
     # Even an exact hash match must not transfer ownership to the uninstaller.

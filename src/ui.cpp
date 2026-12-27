@@ -40,11 +40,19 @@ bool monitorWork(HMONITOR monitor, RECT& work) {
 #ifndef ICM_INSTALLED
 const wstring& settingsPath(){
     static const wstring path=[]{
-        wstring file(32768,L'\0');
-        auto n=GetModuleFileNameW(nullptr,file.data(),static_cast<DWORD>(file.size()));
-        if(!n || n>=file.size())return wstring{};
-        auto pos=file.find_last_of(L'\\',n);
-        return pos==file.npos?wstring{}:file.substr(0,pos+1)+L"ICM.settings.ini";
+        wchar_t local[MAX_PATH];
+        auto n=GetModuleFileNameW(nullptr,local,MAX_PATH);
+        wstring file;
+        if(n>=MAX_PATH){
+            file.resize(32768);
+            n=GetModuleFileNameW(nullptr,file.data(),static_cast<DWORD>(file.size()));
+            if(!n || n>=file.size())return wstring{};
+            file.resize(n);
+        }else file.assign(local,n);
+        auto pos=file.find_last_of(L'\\');
+        if(pos==file.npos)return wstring{};
+        file.replace(pos+1,file.npos,L"ICM.settings.ini");
+        return file;
     }();
     return path;
 }
@@ -59,7 +67,7 @@ DWORD setting(const wchar_t* key,DWORD fallback){
     return file.empty()?fallback:GetPrivateProfileIntW(L"Preferences",key,fallback,file.c_str());
 #endif
 }
-void store(Window& app,const wchar_t* key,DWORD val){
+void store(Window& app,const wchar_t* key,DWORD val) try{
     if(!app.win)return;
 #ifdef ICM_INSTALLED
     if(RegSetKeyValueW(HKEY_CURRENT_USER,ICM_PREFS,key,REG_DWORD,&val,sizeof(val))!=ERROR_SUCCESS)
@@ -69,6 +77,21 @@ void store(Window& app,const wchar_t* key,DWORD val){
     if(file.empty() || !WritePrivateProfileStringW(L"Preferences",key,to_wstring(val).c_str(),file.c_str()))
         app.notice(L"设置已生效，但无法写入同目录的 ICM.settings.ini");
 #endif
+}catch(const std::bad_alloc&){
+    app.notice(L"内存不足，设置已生效但未保存",NoticeLevel::Failed);
+}
+bool fieldText(HWND edit,wstring& value){
+    SetLastError(ERROR_SUCCESS);
+    const int length=GetWindowTextLengthW(edit);
+    if(length<0 || (!length && GetLastError()!=ERROR_SUCCESS))return false;
+    // Leave room for one extra character so growth (even from zero)
+    // cannot be mistaken for a successful, truncated read.
+    value.resize(size_t(length)+2);
+    SetLastError(ERROR_SUCCESS);
+    const int n=GetWindowTextW(edit,value.data(),static_cast<int>(value.size()));
+    if(n!=length || (!n && GetLastError()!=ERROR_SUCCESS))return false;
+    value.resize(n);
+    return true;
 }
 bool signaled(HANDLE h) { return h && WaitForSingleObject(h,0)==WAIT_OBJECT_0; }
 void releaseJob(Job& j){
@@ -109,7 +132,7 @@ void Window::theme(){
 void Window::invalidate(){
     if(win && !hidden)InvalidateRect(win,nullptr,FALSE);
 }
-void Window::notice(std::wstring_view text,bool important){
+void Window::notice(std::wstring_view text,NoticeLevel level){
     if(hidden)return;
     // Replacing a timer cannot recall a WM_TIMER already in the queue.
     // A held click or keyboard focus also belongs to the old notice.
@@ -119,7 +142,7 @@ void Window::notice(std::wstring_view text,bool important){
     if(focus==CloseToast)focus=Nil;
     // Keep the old overlay blocking the controls underneath until repaint.
     if(!hits.empty() && hits.back().id==CloseToast)hits.back().id=Nil;
-    importantJobNotice=important;
+    noticeLevel=level;
     try{toast.assign(text);}
     catch(const std::bad_alloc&){toast=L"内存不足";}
     constexpr UINT duration=3800;
@@ -211,15 +234,48 @@ void Window::syncEdit(){
     SetWindowPos(edit,nullptr,px(editBox.left),px(editBox.top+2),px(width(editBox)),px(22),
                  SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
-// EN_CHANGE runs after the native field changed. Do not show results from
-// an older query until we can read this text, including on a timer refresh.
+// Never leave stale row actions available while the field is unreadable.
+void Window::deferEdit(){
+    pendingEdit=projectionFailed=true;
+    view={};offset=wheel=0;
+    resetInput();invalidate();
+}
+bool Window::writeEdit(const wstring& text){
+    if(!edit)return true;
+    // EN_CHANGE may have left uncommitted input in the native field. Never
+    // overwrite it unless we have the actual text available for rollback.
+    wstring unread;
+    if(pendingEdit){
+        bool saved=false;
+        try{saved=fieldText(edit,unread);}
+        catch(const std::bad_alloc&){}
+        if(!saved){
+            notice(L"暂时无法读取搜索文字，请重试",NoticeLevel::Failed);
+            return false;
+        }
+    }
+    // WM_SETTEXT can send EN_CHANGE synchronously, before go() commits
+    // the new page. Verify the field first, then project exactly once.
+    writingEdit=true;
+    auto write=[&](const wstring& target){
+        try{
+            wstring actual;
+            return SetWindowTextW(edit,target.c_str()) && fieldText(edit,actual) && actual==target;
+        }catch(const std::bad_alloc&){return false;}
+    };
+    const bool ok=write(text);
+    const bool restored=ok || write(pendingEdit?unread:query);
+    writingEdit=false;
+    if(!ok){
+        if(!restored && (page==Connections || page==Processes))deferEdit();
+        notice(L"搜索框更新失败，请重试",NoticeLevel::Failed);
+    }
+    return ok;
+}
 bool Window::readEdit(){
     try{
-        const int length=GetWindowTextLengthW(edit);
-        wstring value(size_t(length)+1,L'\0');
-        const int n=GetWindowTextW(edit,value.data(),static_cast<int>(value.size()));
-        if(n==length){
-            value.resize(n);
+        wstring value;
+        if(fieldText(edit,value)){
             if(value==query && !pendingEdit)return false;
             if(value!=inspectPath)inspectPath.clear();
             query=std::move(value);
@@ -230,9 +286,7 @@ bool Window::readEdit(){
     }catch(const std::bad_alloc&){
         // Treat a short read and a failed allocation alike.
     }
-    pendingEdit=projectionFailed=true;
-    view={};offset=wheel=0;
-    resetInput();invalidate();
+    deferEdit();
     return false;
 }
 void Window::find(){
@@ -248,7 +302,7 @@ void Window::setPeriod(){
     if(!frozen && (page==Connections || page==Processes)){
         if(!SetTimer(win,tick,periods[period]*1000,nullptr)){
             frozen=true;
-            if(toast.empty() || !importantJobNotice)notice(timerFailure);
+            if(toast.empty() || noticeLevel==NoticeLevel::Normal)notice(timerFailure);
         }else if(toast==timerFailure)toast.clear();
     }
 }
@@ -320,6 +374,7 @@ void Window::setHover(int id){
         const int n=std::min(capacity,count()-offset);
         int changed[2],used=0;
         for(int row:{before-Row,id-Row}) if(row>=0 && row<n)changed[used++]=row;
+        if(used==2 && changed[0]>changed[1])std::swap(changed[0],changed[1]);
         if(used)patchTable(std::span(changed,used),false,false);
     }else invalidate();
 }
@@ -363,8 +418,13 @@ void Window::updateSnapshot(std::vector<Connection> next,bool periodic){
             }else{
                 const auto& a=view.groups[pos];
                 const auto& b=fresh.groups[pos];
+                const auto& before=source[a.first];
+                const auto& after=next[b.first];
+                // Process rows show identity and totals, not the particular
+                // socket chosen to represent the group in this snapshot.
                 if(a.tcp!=b.tcp || a.udp!=b.udp || a.established!=b.established ||
-                   a.total!=b.total || source[a.first]!=next[b.first]) changed.push_back(i);
+                   a.total!=b.total || before.pid!=after.pid || before.birth!=after.birth ||
+                   before.image!=after.image) changed.push_back(i);
             }
         }
     }
@@ -390,25 +450,39 @@ void Window::refresh(bool periodic){
         if(!periodic && frozen && page!=Rules)refreshFrozen=true;
         return;
     }
-    loading=true;
-    bool activate=false;
-    refreshView(periodic);
-    // A synchronous COM call can dispatch incoming tray messages. Drain the
-    // latest requested path at a safe point, without nesting another scan.
-    while(!hidden && !deferredInspect.empty()){
-        wstring path;
-        path.swap(deferredInspect);
-        go(Connections,nullptr,std::move(path));
-        if(hidden)break;
-        refreshView(false);
-        activate=true;
+    bool activate=false,restore=false;
+    {
+        loading=true;
+        struct FinishRead {
+            Window& app;
+            ~FinishRead(){app.refreshFrozen=app.loading=false;}
+        } finish{*this};
+        refreshView(periodic);
+        // COM may dispatch tray messages. Drain the latest requested path
+        // without nesting another scan, even after an interrupted activation.
+        while(!hidden && !deferredInspect.empty()){
+            wstring path;
+            path.swap(deferredInspect);
+            activate=true;
+            restore=deferredRestore;
+            deferredRestore=false;
+            if(!go(Connections,nullptr,std::move(path)))break;
+            restore=false;
+            if(hidden)break;
+            refreshView(false);
+        }
     }
-    refreshFrozen=false;
-    loading=false;
-    if(activate && !hidden)show();
+    if(activate && !hidden){
+        // A failed deferred navigation still has to restore a released list.
+        hidden=restore;
+        show();
+    }
 }
 void Window::refreshView(bool periodic){
-    if(pendingEdit && !readEdit())return;
+    if(pendingEdit){
+        if(!readEdit())return;
+        periodic=false; // Same sockets, different query: always project again.
+    }
     bool normal=error.empty();
     const bool sameView=page!=Rules && !lastUpdate.empty();
     std::vector<Connection> next;
@@ -419,7 +493,9 @@ void Window::refreshView(bool periodic){
         std::vector<Rule> nextRules;
         try{nextRules=listRules(readError);}
         catch(const std::bad_alloc&){readError=L"内存不足";}
-        if(hidden || !deferredInspect.empty())return;
+        // A queued inspection can still fail. If this is still the rules
+        // page, apply the returned rules and revalidate any open selection.
+        if(hidden || (page!=Rules && !deferredInspect.empty()))return;
         // Enumeration can pump navigation messages. Keep a frozen snapshot,
         // including a valid empty one. A restored controller may have none.
         if(page==Rules){
@@ -450,16 +526,27 @@ void Window::refreshView(bool periodic){
     wstring previousUpdate;
     bool stamped=false;
     try{
-        if(page!=Rules)next=scanForDisplay(error);
-        if(hidden || !deferredInspect.empty())return;
+        // Enumeration can dispatch a page change followed by a failed edit.
+        // Keep rows inaccessible until the native text can be read again.
+        if(pendingEdit)return;
+        if(page!=Rules){
+            next=scanForDisplay(error);
+            if(hidden || pendingEdit || !deferredInspect.empty())return;
+        }
         SYSTEMTIME now{};GetLocalTime(&now);
         wchar_t buffer[32]{};
         swprintf_s(buffer,L"%02u:%02u:%02u",now.wHour,now.wMinute,now.wSecond);
-        previousUpdate=buffer;
-        lastUpdate.swap(previousUpdate);
-        stamped=true;
-        if(page==Rules)invalidate();
-        else updateSnapshot(std::move(next),periodic && normal && error.empty());
+        if(page==Rules){
+            // The rule list is already committed, even if a queued
+            // inspection later fails to change pages.
+            lastUpdate.assign(buffer);
+            invalidate();
+        }else{
+            previousUpdate=buffer;
+            lastUpdate.swap(previousUpdate);
+            stamped=true;
+            updateSnapshot(std::move(next),periodic && normal && error.empty());
+        }
         if(!error.empty())++scanFailures;
     }catch(const std::bad_alloc&){
         if(stamped)lastUpdate.swap(previousUpdate);
@@ -484,14 +571,21 @@ void Window::show(wstring path){
         if(loading){
             // A new activation after hiding a live controller supersedes
             // that hide. Another hide before the read finishes cancels it.
+            deferredRestore=deferredRestore || hidden;
             hidden=false;
             deferredInspect=std::move(path);
             return;
         }
         // Select the requested page before scanning, even when a running job
         // kept a different page alive in the background.
+        const bool restoring=hidden;
         hidden=false;
-        go(Connections,nullptr,std::move(path));
+        if(!go(Connections,nullptr,std::move(path)) && restoring){
+            // hide() may already have released the previous list.
+            hidden=true;
+            show();
+            return;
+        }
     }else if(hidden){
         hidden=false;
         if(frozen && (page==Connections || page==Processes))rebuild();
@@ -520,6 +614,7 @@ void Window::hide(){
     detail=false;
     selectedTask=-1;
     deferredInspect.clear();
+    deferredRestore=false;
     resetInput();
     wheel=0;
     ShowWindow(win,SW_HIDE);
@@ -554,7 +649,26 @@ void Window::hide(){
     view={};g.release();
     releaseDisplayCache();
 }
-void Window::go(Page target,const Connection* process,wstring path){
+bool Window::go(Page target,const Connection* process,wstring path){
+    // Prepare every owning copy before invalidating the old page or dialog.
+    Connection nextProcess;
+    wstring nextQuery;
+    try{
+        if(process)nextProcess=*process;
+        path=inspectionFilter(std::move(path));
+        nextQuery=path;
+    }catch(const std::bad_alloc&){
+        ++scanFailures;
+        notice(L"内存不足，无法切换页面，请重试",NoticeLevel::Failed);
+        return false;
+    }
+    // The hidden edit must not prevent a rule read or a settings change.
+    // Both data pages always synchronize it again on entry.
+    if((target==Connections || target==Processes) && !writeEdit(nextQuery))return false;
+    // An explicit navigation during a rule read supersedes earlier tray
+    // requests. A subsequent request can still queue its own activation.
+    deferredInspect.clear();
+    deferredRestore=false;
     resetInput();
     savedRuleOffset=0;
     fitRestoredRules=false;
@@ -567,10 +681,9 @@ void Window::go(Page target,const Connection* process,wstring path){
     }
     detail=false; selectedTask=-1; rulesDirty=false; wheel=0;
     pendingEdit=false;
-    page=target; processFilter=process?*process:Connection{};
-    offset=0;inspectPath=inspectionFilter(std::move(path));query=inspectPath;
+    page=target;processFilter=std::move(nextProcess);
+    offset=0;inspectPath=std::move(path);query=std::move(nextQuery);
     filter=0;
-    SetWindowTextW(edit,query.c_str());
     SetFocus(win);
     error.clear();toast.clear();lastUpdate.clear();
     if((page==Connections || page==Processes) && inspectPath.empty() && (frozen || loading)){
@@ -581,6 +694,7 @@ void Window::go(Page target,const Connection* process,wstring path){
         rebuild();
     }else refresh();
     setPeriod();invalidate();
+    return true;
 }
 void Window::closeDialog(){
     detail=false;
@@ -594,11 +708,12 @@ bool Window::awaitingConfirmation() const {
     return launching || pending ||
         std::any_of(tasks.begin(),tasks.end(),[](const Task& task){return !task.active;});
 }
-bool Window::finishLaunch(std::wstring_view why){
+bool Window::finishLaunch(std::wstring_view why,bool cancelled){
     launching=false;
     if(why.empty())return true;
+    if(!cancelled)++jobFailures;
     if(hidden && tasks.empty() && !pending)destroy();
-    else notice(why,true);
+    else notice(why,cancelled?NoticeLevel::Cancelled:NoticeLevel::Failed);
     return false;
 }
 void Window::activate(Op op){
@@ -625,7 +740,9 @@ void Window::activate(Op op){
         // launch must be trackable even if the very next allocation fails.
         if(op==Op::Pause && tasks.size()==tasks.capacity())
             tasks.reserve(std::min<size_t>(24,2*tasks.size()+1));
-        if(!finishLaunch(launchAction(win,op,chosen,selected.id,job))){
+        bool cancelled{};
+        const auto reason=launchAction(win,op,chosen,selected.id,job,cancelled);
+        if(!finishLaunch(reason,cancelled)){
             releaseJob(job);return;
         }
         if(closing){releaseJob(job);return;}
@@ -636,7 +753,6 @@ void Window::activate(Op op){
         }
     }catch(const std::bad_alloc&){
         releaseJob(job);
-        ++jobFailures;
         finishLaunch(L"内存不足，未能启动管理操作");
         return;
     }
@@ -646,11 +762,11 @@ void Window::activate(Op op){
 }
 void Window::checkJobs(){
     bool tasksChanged=false,closeSelected=false;
-    bool started=false,ended=false;
+    bool started=false,ended=false,pauseError=false;
     const auto previousTasks=tasks.size();
     const bool pendingDone=signaled(pending);
     bool rulesChanged=false,connectionsChanged=false;
-    enum Priority { None, Routine, Completed, Cancelled, Failed };
+    enum Priority { None, Routine, Completed, Cancelled, Failed, PauseFailed };
     Priority priority=None;
     const wchar_t* message=nullptr;
     auto reportJob=[&](Priority level,const wchar_t* text){
@@ -660,8 +776,8 @@ void Window::checkJobs(){
         DWORD exitCode=1;
         GetExitCodeProcess(pending,&exitCode);
         CloseHandle(pending);pending=nullptr;
-        if(exitCode!=0 && exitCode!=2)++jobFailures;
         const bool viewer=pendingKind==PendingKind::Viewer;
+        if(exitCode!=0 && (viewer || exitCode!=2))++jobFailures;
         // A viewer can make several changes before it closes. A cancelled
         // confirmation or a TCP termination cannot change persistent rules.
         rulesChanged=viewer || (pendingKind==PendingKind::RuleChange && exitCode!=2);
@@ -681,10 +797,13 @@ void Window::checkJobs(){
                 if(selectedTask==pos)closeSelected=true;
                 else if(selectedTask>pos)--selectedTask;
             }
-            if(exitCode!=0 && exitCode!=2)++jobFailures;
             if(exitCode==0)ended=true;
-            reportJob(exitCode==0?Routine:!i->active && exitCode==2?Cancelled:Failed,
-                   i->active && exitCode!=0?L"临时阻断进程异常退出，请检查连接状态":
+            // A wait failure can signal both ready and process before our first poll.
+            const bool wasReady=i->active || (exitCode!=0 && signaled(i->job.ready));
+            if(exitCode!=0 && (wasReady || exitCode!=2))++jobFailures;
+            if(wasReady && exitCode!=0)pauseError=true;
+            reportJob(exitCode==0?Routine:wasReady?PauseFailed:exitCode==2?Cancelled:Failed,
+                   wasReady && exitCode!=0?L"临时阻断进程异常退出，请检查连接状态":
                    i->active?L"临时阻断已解除":exitCode==2?L"操作已取消":
                    exitCode==0?L"临时阻断已结束":L"未能阻断该连接");
             releaseJob(i->job); i=tasks.erase(i);
@@ -702,13 +821,24 @@ void Window::checkJobs(){
             ++i;
         }
     }
+    if(hidden && pauseError && host){
+        const auto tray=FindWindowW(trayClass,nullptr);
+        DWORD owner{};
+        // A hidden window can finish several independent jobs before it exits.
+        static DWORD notice{};
+        if(tray && GetWindowThreadProcessId(tray,&owner) && owner && owner==GetProcessId(host)){
+            ++notice;
+            PostMessageW(tray,pauseFailed,GetCurrentProcessId(),notice);
+        }
+    }
     if(hidden && tasks.empty() && !pending && !launching){destroy();return;}
     if((!pendingDone && !tasksChanged) || hidden)return;
     // A normal expiry can arrive on the next wait iteration, before the
     // first notice has even been painted. Keep errors and cancellations.
     if(priority==Routine && started && ended)message=L"新的临时阻断已生效，另有临时阻断已解除";
-    if(message && (priority>=Cancelled || !importantJobNotice || toast.empty()))
-        notice(message,priority>=Cancelled);
+    const auto level=priority==PauseFailed?NoticeLevel::PauseFailed:priority==Failed?NoticeLevel::Failed:
+                     priority==Cancelled?NoticeLevel::Cancelled:NoticeLevel::Normal;
+    if(message && (toast.empty() || level>=noticeLevel))notice(message,level);
     // Temporary WFP jobs are local rows. Only a completed management window
     // can have changed the persistent collection. Discard shifted hit targets
     // even when no new enumeration is needed.
@@ -726,6 +856,11 @@ void Window::checkJobs(){
 void Window::choose(int id){
     if(hidden)return;
     if(id>=DetailClose && id<=Resume && (!detail || !hasControl(id)))return;
+    if(id==Prev || id==Next){
+        if(detail || (id==Prev ? !offset : offset+capacity>=count()))return;
+        offset=id==Prev?std::max(0,offset-capacity):offset+capacity;
+        resetInput();wheel=0;invalidate();return;
+    }
     focus=Nil;
     if(id>=Row){
         if(detail || id-Row>=capacity)return;
@@ -771,27 +906,38 @@ void Window::choose(int id){
     }
     switch(id){
     case Quit:
-        if(auto tray=FindWindowW(trayClass,nullptr))PostMessageW(tray,WM_CLOSE,0,0);
+        if(!requestOwnedTrayExit(host)){
+            notice(L"未能通知托盘退出，请稍后重试");
+            return;
+        }
         destroy();return;
     case ToTray:hide();return;
     case ThemeLight:case ThemeDark:darkMode=id==ThemeDark;store(*this,L"Dark",darkMode);theme();break;
     case Toggle:frozen=!frozen;if(!frozen)refresh();setPeriod();break;
     case Refresh:refresh();break;
     case Search:find();return;
-    case Clear:SetWindowTextW(edit,L"");break;
+    case Clear:
+        if(writeEdit(L"")){
+            query.clear();inspectPath.clear();pendingEdit=false;offset=0;
+            rebuild();
+        }
+        break;
     case ResetPid:processFilter={};offset=0;rebuild();break;
-    case Prev:resetInput();wheel=0;offset=std::max(0,offset-capacity);break;
-    case Next:resetInput();wheel=0;if(offset+capacity<count())offset+=capacity;break;
     case About:
         if(page==Settings){resetInput();++dialogSerial;detail=true;toast.clear();}
         break;
-    case CopyReport:if(detail && page==Settings)copy(report());break;
     case DetailClose:closeDialog();break;
-    case ClipAddress:copy(page==Rules && selectedTask<0?selected.address:remoteText(chosen));break;
-    case ClipPath:copy(page==Rules && selectedTask<0?selected.path:chosen.path());break;
-    case ClipRuleName:
-        if(page==Rules && selectedTask<0 && selected.readOnly() && !selected.id.empty())
-            copy(ruleNamePrefix+selected.id);
+    case CopyReport:case ClipAddress:case ClipPath:case ClipRuleName:
+        // Construct the text before opening or clearing the clipboard.
+        try{
+            if(id==CopyReport){if(detail && page==Settings)copy(report());}
+            else if(id==ClipAddress)copy(page==Rules && selectedTask<0?selected.address:remoteText(chosen));
+            else if(id==ClipPath)copy(page==Rules && selectedTask<0?selected.path:chosen.path());
+            else if(page==Rules && selectedTask<0 && selected.readOnly() && !selected.id.empty())
+                copy(ruleNamePrefix+selected.id);
+        }catch(const std::bad_alloc&){
+            notice(L"内存不足，复制失败，请重试");
+        }
         break;
     case Terminate:activate(Op::Terminate);break;
     case Pause:activate(Op::Pause);break;
@@ -817,9 +963,10 @@ void Window::choose(int id){
         else{
             launching=true;
             try{
-                if(finishLaunch(openRuleViewer(win,pending)))pendingKind=PendingKind::Viewer;
+                bool cancelled{};
+                const auto reason=openRuleViewer(win,pending,cancelled);
+                if(finishLaunch(reason,cancelled))pendingKind=PendingKind::Viewer;
             }catch(const std::bad_alloc&){
-                ++jobFailures;
                 finishLaunch(L"内存不足，无法启动规则查看器");
             }
         }
@@ -883,16 +1030,24 @@ void Window::key(int vk){
 LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_CREATE:{
-        darkMode=setting(L"Dark",0)!=0;
-        const DWORD saved=setting(L"Accent",0);
-        accent=saved<accents.size()?int(saved):0;
-        period=int(std::min(setting(L"Period",1),3ul));
+        bool defaults=false;
+        try{
+            const bool savedDark=setting(L"Dark",0)!=0;
+            const DWORD saved=setting(L"Accent",0);
+            const auto interval=std::min(setting(L"Period",1),3ul);
+            darkMode=savedDark;
+            accent=saved<accents.size()?int(saved):0;
+            period=int(interval);
+        }catch(const std::bad_alloc&){defaults=true;}
         theme();
         edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|ES_AUTOHSCROLL,0,0,0,0,win,
                              nullptr,GetModuleHandleW(nullptr),nullptr);
+        if(!edit)return -1;
         SendMessageW(edit,EM_SETLIMITTEXT,30000,0);
-        if(!inspectPath.empty()){query=inspectPath;SetWindowTextW(edit,query.c_str());}
-        resize();refresh();setPeriod();return 0;
+        if(!query.empty() && !writeEdit(query))return -1;
+        resize();refresh();setPeriod();
+        if(defaults && toast.empty())notice(L"内存不足，已使用默认设置",NoticeLevel::Failed);
+        return 0;
     }
     case WM_CTLCOLOREDIT:{
         auto dc=reinterpret_cast<HDC>(wp);
@@ -901,8 +1056,11 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_COMMAND:
         if(edit && reinterpret_cast<HWND>(lp)==edit){
+            if(writingEdit || (page!=Connections && page!=Processes))return 0;
             if(HIWORD(wp)==EN_CHANGE){
                 if(readEdit())rebuild();
+            }else if(HIWORD(wp)==EN_MAXTEXT || HIWORD(wp)==EN_ERRSPACE){
+                notice(L"未能完整输入搜索文字，请缩短后重试",NoticeLevel::Failed);
             }else if(HIWORD(wp)==EN_SETFOCUS || HIWORD(wp)==EN_KILLFOCUS){
                 editing=HIWORD(wp)==EN_SETFOCUS;
                 if(editing)focus=Nil;
@@ -1003,10 +1161,10 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
                 // A short last page may start beyond the last full viewport.
                 // Scrolling down there must never move backwards.
                 const int delta=3*(wheel/WHEEL_DELTA);
-                resetInput();
-                offset=delta>0?std::max(0,offset-delta):
-                       std::min(offset-delta,std::max(offset,count()-capacity));
-                wheel%=WHEEL_DELTA;invalidate();
+                const int next=delta>0?std::max(0,offset-delta):
+                               std::min(offset-delta,std::max(offset,count()-capacity));
+                wheel%=WHEEL_DELTA;
+                if(next!=offset){resetInput();offset=next;invalidate();}
             }
         }
         return 0;
@@ -1027,7 +1185,9 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
         return TRUE;
     }
     case WM_APP+10:{
-        if(closing)return openUnavailable;
+        // A previous activation may have succeeded but lost both replies.
+        // Acknowledge that retry even on shutdown, without showing it again.
+        if(closing && (!wp || wp!=lastOpenRequest))return openUnavailable;
         ReplyMessage(TRUE);
         // A late reply can miss the tray's synchronous timeout. Acknowledge
         // even a duplicate to the owning host, without opening twice.
@@ -1049,6 +1209,8 @@ LRESULT Window::onMessage(UINT msg,WPARAM wp,LPARAM lp){
 int runWindow(DWORD hostPid,const wstring& inspect){
     Window app;
     app.inspectPath=inspectionFilter(inspect);
+    // Prepare both owning strings before entering the native window callback.
+    app.query=app.inspectPath;
     app.host=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,hostPid);
     if(!app.host)return 1;
     WNDCLASSW wc{};
@@ -1066,6 +1228,11 @@ int runWindow(DWORD hostPid,const wstring& inspect){
         WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,area.left+(aw-ww)/2,area.top+(ah-wh)/2,ww,wh,
         nullptr,nullptr,wc.hInstance,&app);
     if(!win)return 1;
+    // The HWND is discoverable during WM_CREATE, which can still fail.
+    auto tray=FindWindowW(trayClass,nullptr);
+    DWORD owner{};
+    if(tray && GetWindowThreadProcessId(tray,&owner) && owner==hostPid)
+        PostMessageW(tray,windowReady,GetCurrentProcessId(),reinterpret_cast<LPARAM>(win));
     app.show();
     // Process and event notifications share the message pump. Hidden windows
     // awaiting a temporary rule have no refresh timer and no busy loop.

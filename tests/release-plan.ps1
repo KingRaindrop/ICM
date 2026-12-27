@@ -19,16 +19,20 @@ $sample = Join-Path $root 'marker.bin'
 $encoding = [Text.Encoding]::Unicode
 $prefix = 'x' * 32764
 $portable = "ICM.Network.Tray.1.Portable`0ICM.Network.Window.1.Portable`0"
-foreach ($channel in 'Portable','Installed','Development','Portable.TestTag') {
+foreach ($channel in 'Portable','Installed','Development','Preview','Portable.TestTag') {
     [IO.File]::WriteAllText($sample, $prefix + $portable.Replace('Portable', $channel), $encoding)
     if ((Test-ICMArtifactRole $sample) -ne ($channel -eq 'Portable') -or (Test-ICMArtifactRole $sample -Installer)) {
         throw "Wrong role for channel $channel"
     }
 }
+foreach ($marker in "ICM.Network.Tray.1.Preview`0","ICM.Network.Window.1.Preview`0","--preview`0","--soak`0") {
+    [IO.File]::WriteAllText($sample, $prefix + $marker + $portable, $encoding)
+    if (Test-ICMArtifactRole $sample) { throw "Preview accepted as portable: $marker" }
+}
 [IO.File]::WriteAllText($sample, $prefix + 'Inno Setup Setup Data (7.0.0)', [Text.Encoding]::ASCII)
 if (!(Test-ICMArtifactRole $sample -Installer) -or (Test-ICMArtifactRole $sample)) { throw 'Wrong setup role' }
 [IO.File]::Delete($sample)
-Write-Host 'PASS  Portable, installed, development, tagged and Inno markers across a buffer boundary'
+Write-Host 'PASS  Portable, installed, development, current and legacy preview, tagged and Inno markers across a buffer boundary'
 
 $cache = (New-Item -ItemType Directory -Path (Join-Path $root 'cache')).FullName
 $build = (New-Item -ItemType Directory -Path (Join-Path $root 'build')).FullName

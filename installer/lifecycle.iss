@@ -178,14 +178,17 @@ begin
   Result := GetSpaceOnDisk64(Path, Free, Total);
 end;
 
-function EmptyFolder(const Dir: String): Boolean;
+function EmptyFolder(const Dir: String; AllowInterrupted: Boolean; const Staged: String): Boolean;
 var F: TFindRec;
 begin
   Result := True;
   if FindFirst(AddBackslash(Dir)+'*', F) then begin
     try
       repeat
-        if (F.Name<>'.') and (F.Name<>'..') then begin Result := False; break; end;
+        if (F.Name='.') or (F.Name='..') then continue;
+        if AllowInterrupted and ((F.Name='ICM.exe') or (F.Name='Guide.html') or (F.Name=Staged)) then continue;
+        Result := False;
+        break;
       until not FindNext(F);
     finally
       FindClose(F);
@@ -254,18 +257,25 @@ function CloseProbe(Handle: THandle): Boolean;
 
 { A zero-access handle can identify the file even during a read-sharing
   violation. A replacement or edit invalidates this provisional identity. }
+function HandleStamp(H: THandle): String;
+var Info: TProbeFileInfo;
+begin
+  Result := '';
+  if not ProbeFileInfo(H,Info) or ((Info.Attributes and $410)<>0) or (Info.Links<>1) or
+     ((Info.IndexHigh=0) and (Info.IndexLow=0)) then exit;
+  Result := '@'+IntToStr(Info.Volume)+'-'+IntToStr(Info.IndexHigh)+'-'+IntToStr(Info.IndexLow)+
+    '-'+IntToStr(Info.CreatedHigh)+'-'+IntToStr(Info.CreatedLow)+'-'+IntToStr(Info.WrittenHigh)+
+    '-'+IntToStr(Info.WrittenLow)+'-'+IntToStr(Info.SizeHigh)+'-'+IntToStr(Info.SizeLow);
+end;
+
 function FileStamp(const Path: String): String;
-var H: THandle; Info: TProbeFileInfo;
+var H: THandle;
 begin
   Result := '';
   H := ProbeFile(Path,0,7,0,3,$00200000,0);
   if H=THandle(-1) then exit;
   try
-    if not ProbeFileInfo(H,Info) or ((Info.Attributes and $410)<>0) or (Info.Links<>1) or
-       ((Info.IndexHigh=0) and (Info.IndexLow=0)) then exit;
-    Result := '@'+IntToStr(Info.Volume)+'-'+IntToStr(Info.IndexHigh)+'-'+IntToStr(Info.IndexLow)+
-      '-'+IntToStr(Info.CreatedHigh)+'-'+IntToStr(Info.CreatedLow)+'-'+IntToStr(Info.WrittenHigh)+
-      '-'+IntToStr(Info.WrittenLow)+'-'+IntToStr(Info.SizeHigh)+'-'+IntToStr(Info.SizeLow);
+    Result := HandleStamp(H);
   finally
     CloseProbe(H);
   end;
@@ -666,22 +676,44 @@ begin
   RegDeleteKeyIfEmpty(HKCU, MenuKey);
 end;
 
-function RemoveOwnedFile(const Dir, Name, Digest: String): TRemovalStatus;
+function RemoveRecordedFile(const Dir, Name, Digest, Stamp: String): TRemovalStatus;
 var Path: String; Attempt: Integer;
+#ifdef TestTag
+    Busy: TFileStream; Mode: String;
+#endif
 begin
   Result := RemovalDone;
   Path := AddBackslash(Dir)+Name;
   if not ValidFileDigest(Digest) then exit;
+#ifdef TestTag
+  Busy := nil;
+  if IsUninstaller and PlainFile(Path) then begin
+    Mode := ExpandConstant('{param:ICMTestBusyFile|}');
+    if (Mode=Name) or (Mode='short') then begin
+      if Name='ICM.exe' then Busy := TFileStream.Create(Path,$0020)
+      else Busy := TFileStream.Create(Path,$0010);
+      Log('ICM test lock acquired during uninstall: '+Name);
+    end;
+  end;
+  try
+#endif
   for Attempt := 1 to 4 do begin
     if Attempt>1 then Sleep(120);
+#ifdef TestTag
+    if (Mode='short') and (Attempt=2) then begin Busy.Free; Busy := nil; end;
+#endif
     if not FileExists(Path) then exit;
-    if not PlainFile(Path) then begin Result := RemovalForeign; exit; end;
+    if not PlainFile(Path) or ((Stamp<>'') and (FileStamp(Path)<>Stamp)) then begin
+      Result := RemovalForeign;
+      exit;
+    end;
     try
       if CompareText(GetSHA256OfFile(Path),Digest)<>0 then begin
         Result := RemovalForeign;
         Log('Preserving modified file: '+Path);
         exit;
       end;
+      if (Stamp<>'') and (FileStamp(Path)<>Stamp) then begin Result := RemovalForeign; exit; end;
       if DeleteFile(Path) then exit;
     except
       Log('ICM file removal unavailable: '+GetExceptionMessage);
@@ -689,6 +721,16 @@ begin
   end;
   Result := RemovalBusy;
   Log('Unable to delete the installed file: '+Path);
+#ifdef TestTag
+  finally
+    if Busy<>nil then Busy.Free;
+  end;
+#endif
+end;
+
+function RemoveOwnedFile(const Dir, Name, Digest: String): TRemovalStatus;
+begin
+  Result := RemoveRecordedFile(Dir,Name,Digest,'');
 end;
 
 function StopSetup(const Reason: String): Boolean;
@@ -757,6 +799,8 @@ begin
   ReadOwnership(InstalledDir);
 end;
 
+#include "rollback.iss"
+
 function CheckLocation(const Dir: String): String;
 var Free: Int64; Path, Digest: String;
 begin
@@ -764,11 +808,15 @@ begin
   if (Length(Dir)<4) or (Copy(Dir,2,2)<>':\') or FileExists(Dir) then exit;
   if InstalledDir<>'' then begin
     if not SamePath(Dir,InstalledDir) then exit;
-  end else if DirExists(Dir) and not EmptyFolder(Dir) then exit;
+  end else if DirExists(Dir) then begin
+    Result := CheckFirstInstall(Dir,False);
+    if Result<>'' then exit;
+    Result := CustomMessage('FolderConflict');
+  end;
   Path := AddBackslash(Dir)+'ICM.exe';
   if DirExists(Path) then exit;
   try
-    if FileExists(Path) then begin
+    if (InstalledDir<>'') and FileExists(Path) then begin
       if not PlainFile(Path) then exit;
       Digest := GetSHA256OfFile(Path);
       { Repair a missing or zero-length image, but never replace unknown content. }
@@ -780,7 +828,7 @@ begin
     end;
     Path := AddBackslash(Dir)+'Guide.html';
     if WizardIsComponentSelected('guide') and DirExists(Path) then exit;
-    if WizardIsComponentSelected('guide') and FileExists(Path) and
+    if (InstalledDir<>'') and WizardIsComponentSelected('guide') and FileExists(Path) and
         (not PlainFile(Path) or (OldGuideHash='') or (CompareText(GetSHA256OfFile(Path),OldGuideHash)<>0)) then begin
       Result := LocalText('请先备份并移走目录中改动过的 Guide.html。','Move the modified Guide.html to a safe location first.'); exit;
     end;
@@ -896,21 +944,49 @@ begin
   Log('ICM selected components: '+WizardSelectedComponents(False)+' / tasks: '+WizardSelectedTasks(False));
 end;
 
-#include "rollback.iss"
+function ExpectedDigest(const Name, Digest: String): String;
+begin
+  Result := Digest;
+#ifdef TestTag
+  if ExpandConstant('{param:ICMVerifyFailure|}')=Name then begin
+    Log('ICM test verification failure: '+Name);
+    Result := StringOfChar('0',64);
+  end;
+#endif
+end;
+
+procedure VerifyPublishedFile(var Item: TPreviousFile; const Kind: String);
+var Stamp: String;
+begin
+  if CompareText(GetSHA256OfFile(Item.Path),ExpectedDigest(Kind,Item.NewHash))<>0 then
+    RaiseException(CustomMessage('CoreError'));
+  { The handle held across the rename identifies the file we published.
+    A new occupant with identical bytes must not inherit that identity. }
+  Stamp := FileStamp(Item.Path);
+  if (Item.VerifiedStamp<>'') and (Item.VerifiedStamp<>Stamp) then
+    RaiseException(CustomMessage('FolderConflict'));
+  if Item.VerifiedStamp='' then Item.VerifiedStamp := Stamp;
+end;
 
 procedure VerifyCore;
 begin
-  if CompareText(GetSHA256OfFile(ExpandConstant('{app}\ICM.exe')),'{#ProgramHash}')<>0 then
-    RaiseException(CustomMessage('CoreError'));
-  PriorProgram.VerifiedStamp := FileStamp(ExpandConstant('{app}\ICM.exe'));
+  VerifyPublishedFile(PriorProgram,'core');
 #ifdef TestTag
   { A controlled, post-preflight sharing violation in isolated tests only. }
+  if (InstalledDir='') and (ExpandConstant('{param:ICMLockAfterCore|}')='7') then begin
+    LateCore := TFileStream.Create(ExpandConstant('{app}\ICM.exe'),$0010);
+    Log('ICM test lock during first install');
+    RaiseException(CustomMessage('CoreError'));
+  end;
   if (PreviousUninstaller<>'') and (ExpandConstant('{param:ICMLockAfterCore|}')<>'') then begin
     LateLock := TFileStream.Create(PreviousUninstaller,$0020);
     if ExpandConstant('{param:ICMLockAfterCore|}')='2' then
       LateCore := TFileStream.Create(ExpandConstant('{app}\ICM.exe'),$0020);
     if ExpandConstant('{param:ICMLockAfterCore|}')='3' then
       LateCore := TFileStream.Create(ExpandConstant('{app}\ICM.exe'),$0010);
+    if (ExpandConstant('{param:ICMLockAfterCore|}')='4') or
+       (ExpandConstant('{param:ICMLockAfterCore|}')='5') then
+      LateCore := TFileStream.Create(PriorProgram.Backup,$0010);
     Log('ICM test lock acquired after core replacement');
   end;
 #endif
@@ -918,9 +994,11 @@ end;
 
 procedure VerifyGuide;
 begin
-  if CompareText(GetSHA256OfFile(ExpandConstant('{app}\Guide.html')),'{#GuideHash}')<>0 then
-    RaiseException(CustomMessage('CoreError'));
-  PriorGuide.VerifiedStamp := FileStamp(ExpandConstant('{app}\Guide.html'));
+  VerifyPublishedFile(PriorGuide,'guide');
+#ifdef TestTag
+  if ExpandConstant('{param:ICMLockAfterCore|}')='6' then
+    LateCore := TFileStream.Create(ExpandConstant('{app}\Guide.html'),$0010);
+#endif
 end;
 
 procedure ReconcileOptions;
@@ -975,8 +1053,11 @@ begin
   if NewDesktop then RemoveOwnedShortcut(DesktopLink,InstallPath,DesktopHash);
   if NewStart then RemoveOwnedShortcut(StartLink,InstallPath,StartHash);
   if NewVerb then RemoveOurMenu(InstallPath);
-  if NewGuide then RemoveOwnedFile(InstallPath,'Guide.html','{#GuideHash}');
-  if NewCore then RemoveOwnedFile(InstallPath,'ICM.exe','{#ProgramHash}');
+  if NewGuide then RemoveNewFile(PriorGuide,3,'Guide.html','{#GuideHash}');
+  if NewCore then RemoveNewFile(PriorProgram,0,'ICM.exe','{#ProgramHash}');
+#ifdef TestTag
+  if LateCore<>nil then LateCore.Free;
+#endif
   if NewFolder then RemoveDir(InstallPath);
 end;
 
@@ -998,21 +1079,19 @@ begin
   end;
 end;
 
-#ifndef FileTest
-procedure UninstallShortcut(const Link, Dir, Expected: String);
+procedure RequireRemoved(Status: TRemovalStatus; const Path: String);
 var Reason: String;
 begin
-  if RemoveOwnedShortcut(Link,Dir,Expected)<>RemovalBusy then exit;
+  if Status<>RemovalBusy then exit;
   { Inno still permits an abort here. Preserve the application, ownership
     record and uninstaller so the user can close the reader and retry. }
-  Reason := FileBusy(Link);
+  Reason := FileBusy(Path);
   if not UninstallSilent then MsgBox(Reason,mbError,MB_OK);
   Abort;
 end;
-#endif
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var Dir: String;
+var Dir, BusyBackup: String;
 begin
   { After Inno's initial confirmation, before any uninstall changes. }
   if CurUninstallStep=usAppMutexCheck then begin
@@ -1044,13 +1123,21 @@ begin
   end;
   if CurUninstallStep<>usUninstall then exit;
   Dir := ExpandConstant('{app}');
+  InstallPath := Dir;
+  BusyBackup := CleanupBackups;
+  if BusyBackup<>'' then RequireRemoved(RemovalBusy,BusyBackup);
 #ifndef FileTest
-  if TrackedShortcut('desktopicon') then UninstallShortcut(DesktopLink,Dir,DesktopHash);
-  if TrackedShortcut('startmenu') then UninstallShortcut(StartLink,Dir,StartHash);
+  if TrackedShortcut('desktopicon') then
+    RequireRemoved(RemoveOwnedShortcut(DesktopLink,Dir,DesktopHash),DesktopLink);
+  if TrackedShortcut('startmenu') then
+    RequireRemoved(RemoveOwnedShortcut(StartLink,Dir,StartHash),StartLink);
 #endif
-  RemoveOwnedFile(Dir,'Guide.html',OldGuideHash);
-  RemoveOwnedFile(Dir,'ICM.exe',OldCoreHash);
+  RequireRemoved(RemoveOwnedFile(Dir,'Guide.html',OldGuideHash),AddBackslash(Dir)+'Guide.html');
+  RequireRemoved(RemoveOwnedFile(Dir,'ICM.exe',OldCoreHash),AddBackslash(Dir)+'ICM.exe');
 #ifndef FileTest
+  { A core-only install has no Inno uninstall entry for the guide digest.
+    Failed additions can still have registered it for a later retry. }
+  if PendingGuideRemoval(Dir) then RegDeleteValue(HKCU,StateKey,'GuideSHA256');
   RegDeleteValue(HKCU,StateKey,'PendingGuideSHA256');
   RegDeleteValue(HKCU,StateKey,'PendingDesktopSHA256');
   RegDeleteValue(HKCU,StateKey,'PendingStartSHA256');

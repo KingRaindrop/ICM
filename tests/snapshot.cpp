@@ -17,9 +17,14 @@
 constexpr DWORD largeRequest = 1024 * 1024;
 static unsigned blocked{}, largeAllocations{};
 static bool limitScratch{};
+static size_t allocationLimit = largeRequest;
+static size_t largeRowBytes{};
 void* operator new(size_t n) {
     if (n >= largeRequest) ++largeAllocations;
-    if (limitScratch && n >= largeRequest) {
+    // Sum the large row allocations in a scan. This also bounds their
+    // simultaneous size while a vector moves to new storage.
+    if (n >= 6000000) largeRowBytes += n;
+    if (limitScratch && n >= allocationLimit) {
         ++blocked;
         throw std::bad_alloc{};
     }
@@ -34,6 +39,8 @@ struct Instance { DWORD birth; const wchar_t* name; };
 constexpr Instance a{40, L"A.exe"}, b{50, L"B.exe"};
 std::array<Instance, 4> tables{};
 unsigned current{}, opened{}, closed{}, paths{}, rowsPerTable{};
+std::array<unsigned, 4> tableSizes{};
+bool diversePids{};
 enum class Reply { Normal, Retry, Exhausted, NoMemory, Overflow, ShortHeader, Truncated, BadCount, BadSize };
 Reply reply{};
 unsigned target{}, attempts{};
@@ -50,8 +57,22 @@ PCWSTR WSAAPI ntop(INT family, const void* bytes, PWSTR text, size_t capacity) {
     return InetNtopW(family, bytes, text, capacity);
 }
 
+unsigned sizeReads{};
+enum class Probe { Normal, Fail, Overflow, GrowAfterProbe } probe{};
 template<class Table>
 DWORD read(void* buffer, DWORD* bytes, unsigned table) {
+    const auto count = tableSizes[table] ? tableSizes[table] : rowsPerTable;
+    if (!buffer) {
+        // Sizing must not change the identity of the table being decoded.
+        assert(!*bytes);
+        ++sizeReads;
+        if (probe == Probe::Fail) return ERROR_ACCESS_DENIED;
+        unsigned estimate = count ? count : 6;
+        if (probe == Probe::GrowAfterProbe && table == 3) --estimate;
+        *bytes = probe == Probe::Overflow ? MAXDWORD :
+            static_cast<DWORD>(offsetof(Table, table) + estimate * sizeof(Table::table[0]));
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
     current = table;
     addressIndex = 0;
     if (table == target && reply != Reply::Normal) {
@@ -66,17 +87,17 @@ DWORD read(void* buffer, DWORD* bytes, unsigned table) {
         }
     }
     auto* data = static_cast<Table*>(buffer);
-    if (rowsPerTable) {
-        const auto needed = static_cast<DWORD>(offsetof(Table, table) + rowsPerTable * sizeof(data->table[0]));
+    if (count) {
+        const auto needed = static_cast<DWORD>(offsetof(Table, table) + count * sizeof(data->table[0]));
         if (*bytes < needed) {
             *bytes = needed;
             return ERROR_INSUFFICIENT_BUFFER;
         }
-        data->dwNumEntries = rowsPerTable;
-        for (unsigned i = 0; i < rowsPerTable; ++i) {
+        data->dwNumEntries = count;
+        for (unsigned i = 0; i < count; ++i) {
             auto& row = data->table[i];
             row = {};
-            row.dwOwningPid = 100;
+            row.dwOwningPid = diversePids ? 1000 + table * count + i : 100;
             row.dwLocalPort = htons(static_cast<u_short>(6000 + i));
             if constexpr (requires { row.dwState; }) row.dwState = MIB_TCP_STATE_LISTEN;
         }
@@ -129,7 +150,7 @@ DWORD udp(void* p, DWORD* size, BOOL, ULONG family, UDP_TABLE_CLASS, ULONG) {
                              : read<MIB_UDP6TABLE_OWNER_PID>(p, size, 3);
 }
 HANDLE open(DWORD, BOOL, DWORD pid) {
-    assert(pid == 100 || pid == 200 || pid == 300);
+    assert(pid == 100 || pid == 200 || pid == 300 || (diversePids && pid >= 1000));
     if (pid == 100 && denyProcess) return nullptr;
     if (pid == 300) return nullptr; // Permanently inaccessible service.
     ++opened;
@@ -294,9 +315,112 @@ void checkRowReservation() {
     estimate.recordSize(500000);
     estimate.recordSize(500000);
     assert(estimate.reserveRows * sizeof(Connection) <= 16 * 1024 * 1024);
+    // A 160K-row snapshot fits a single 21 MiB allocation. Geometric
+    // growth from a saturated 16 MiB hint used to fail every third read.
+    allocationLimit = 21u * 1024 * 1024;
+    limitScratch = true;
+    blocked = 0;
+    for (unsigned n : {149796u, 149800u, 160000u}) {
+        releaseDisplayCache();
+        fake::rowsPerTable = n / 4;
+        for (unsigned i = 0; i < 12; ++i) {
+            largeAllocations = 0;
+            const auto rows = scanForDisplay(error);
+            assert(rows.size() == n && error.empty() && !blocked);
+            assert(i < 2 || largeAllocations == 1);
+        }
+        fake::rowsPerTable = 0;
+        assert(scanForDisplay(error) == small && error.empty());
+        assert(!displayCache() || displayCache()->reserveRows <= 256);
+    }
+    limitScratch = false;
+    allocationLimit = largeRequest;
+    puts("PASS: 36 large scans around the 16 MiB hint cap under a 21 MiB allocation limit");
     assert(fake::opened == fake::closed);
     releaseDisplayCache();
     puts("PASS: refused row reservation, real allocation failure, sustained large snapshots and shrink");
+}
+
+void checkSkewedTables() {
+    using namespace icm;
+    fake::tables.fill(fake::a);
+    std::wstring error;
+    fake::sizeReads = 0;
+    assert(scanForDisplay(error).size() == 24 && !fake::sizeReads && error.empty());
+    for (const auto& shape : {std::array<unsigned, 4>{5000, 5000, 60000, 90000},
+                              std::array<unsigned, 4>{20000, 20000, 60000, 60000},
+                              std::array<unsigned, 4>{80000, 60000, 10000, 10000},
+                              std::array<unsigned, 4>{10000, 10000, 60000, 80000}}) {
+        releaseDisplayCache();
+        fake::tableSizes = shape;
+        // Cross the old 160K + 1/16 capacity boundary from a steady scan.
+        constexpr unsigned changes[]{0,1,0,4096,0,9999,0,10000,0,10001,0,15000};
+        for (unsigned i = 0; i < 36; ++i) {
+            const unsigned extra = i < 12 ? 0 : changes[i % std::size(changes)];
+            fake::tableSizes.back() = shape.back() + extra;
+            largeRowBytes = 0;
+            const auto rows = scanForDisplay(error);
+            assert(error.empty() && rows.size() == 160000 + extra);
+            assert(largeRowBytes >= rows.size() * sizeof(Connection) && largeRowBytes <= 30u * 1024 * 1024);
+        }
+    }
+    assert(fake::sizeReads);
+    // An earlier, smaller table must not force a near-full reservation
+    // before the first batch of a larger, differently distributed snapshot.
+    releaseDisplayCache();
+    fake::tableSizes.fill(30000);
+    for (int i = 0; i < 2; ++i) assert(scanForDisplay(error).size() == 120000 && error.empty());
+    fake::tableSizes = {5000, 5000, 60000, 90000};
+    largeRowBytes = 0;
+    assert(scanForDisplay(error).size() == 160000 && error.empty());
+    assert(largeRowBytes <= 30u * 1024 * 1024);
+    releaseDisplayCache();
+    fake::probe = fake::Probe::GrowAfterProbe;
+    fake::tableSizes = {159980, 5, 5, 11};
+    largeRowBytes = 0;
+    assert(scanForDisplay(error).size() == 160001 && error.empty());
+    assert(largeRowBytes <= 30u * 1024 * 1024);
+    for (auto mode : {fake::Probe::Fail, fake::Probe::Overflow}) {
+        releaseDisplayCache();
+        fake::probe = mode;
+        fake::tableSizes = {80000, 60000, 10000, 10000};
+        const auto rows = scanForDisplay(error);
+        assert(rows.size() == 160000 && error.empty());
+    }
+    fake::probe = fake::Probe::Normal;
+    fake::tableSizes.fill(0);
+    releaseDisplayCache();
+    puts("PASS: 144 skewed 160K scans within 30 MiB of large row allocations, failed and oversized size hints");
+}
+
+void checkSparseCache() {
+    using namespace icm;
+    releaseDisplayCache();
+    std::wstring error;
+    for (unsigned round = 0; round < 2; ++round) {
+        fake::rowsPerTable = 4000;
+        fake::diversePids = true;
+        assert(scanForDisplay(error).size() == 16000 && error.empty());
+        const auto buckets = displayCache()->processes.bucket_count();
+        assert(buckets >= 16000);
+        fake::rowsPerTable = 1024;
+        fake::diversePids = false;
+        const auto saved = scanForDisplay(error);
+        assert(saved.size() == 4096 && error.empty());
+        const auto paths = fake::paths;
+        // Rebound after three sparse scans. Only a sustained drop should
+        // release the buckets, without invalidating the remaining image.
+        for (unsigned i = 1; i < (round ? 15u : 3u); ++i) {
+            assert(scanForDisplay(error) == saved && error.empty() && fake::paths == paths);
+            assert(displayCache() && displayCache()->processes.size() == 1);
+            const auto current = displayCache()->processes.bucket_count();
+            assert(i < 3 ? current == buckets : current < 1024);
+        }
+    }
+    assert(fake::opened == fake::closed);
+    fake::rowsPerTable = 0;
+    releaseDisplayCache();
+    puts("PASS: transient and sustained PID cache sparsity with unchanged process images");
 }
 
 void checkCacheRecovery() {
@@ -437,6 +561,8 @@ int main() {
     checkAddressReuse();
     checkCacheRecovery();
     checkRowReservation();
+    checkSkewedTables();
+    checkSparseCache();
     puts("PASS: address conversion failures, PID reuse, cache expiration and access recovery");
     return 0;
 }

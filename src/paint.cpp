@@ -75,7 +75,10 @@ void Window::navigation(){
         if(!compact && i==2 && !tasks.empty()) g.dot(rail-30,y+24,4,t.primary);
     }
     if(compact){
-        button(ToTray,box((rail-42)/2,h-67,42,42),glyph::tray,L"",4);
+        region(ToTray,box(10,h-67,rail-20,59));
+        const auto icon=box((rail-42)/2,h-67,42,42);
+        if(over(ToTray))g.pill(icon,21,t.muted,pressed==ToTray?.17f:.09f);
+        g.icon(glyph::tray,icon,18,t.muted);
         g.text(L"收起",box(0,h-31,rail,23),12,t.muted,Center);
     }else{
         Box r=box(14,h-66,rail-24,46);
@@ -191,7 +194,11 @@ void Window::avatar(const Connection& c,float l,float y,float size) {
         auto hue=c.name().size()%3;
         g.pill(r,size*.31f,hue==1?t.liveBg:hue==2?t.blueBg:t.selected);
         if(!c.pid || c.pid==4) g.icon(glyph::pc,r,15,t.muted);
-        else g.text(c.name().substr(0,1),r,int(size*.55f),hue==1?t.live:hue==2?t.blue:t.onSelected,Center,true);
+        else{
+            const std::wstring_view name=c.name();
+            const auto units=name.size()>=2 && IS_SURROGATE_PAIR(name[0],name[1])?2u:1u;
+            g.text(name.substr(0,units),r,int(size*.55f),hue==1?t.live:hue==2?t.blue:t.onSelected,Center,true);
+        }
     }
 }
 
@@ -211,7 +218,7 @@ std::array<float,8> columns(Page page,float s) {
     return {0,s*.29f,s*.54f,s-155,s-44,s,s,s};
 }
 }
-void Window::row(int pos,Box r,bool recordHit){
+void Window::row(int pos,Box r,bool recordHit,ULONGLONG now){
     int id=Row+pos-offset;
     if(recordHit) region(id,r);
     if(over(id))g.pill(r,10,t.hover);
@@ -253,14 +260,9 @@ void Window::row(int pos,Box r,bool recordHit){
             g.text(L"临时阻断",cell(2),14,t.muted);
             wstring status=job.active?L"计时不可用":L"等待确认";
             if(job.active && job.deadline){
-                const auto now=pauseClockMs();
                 if(now && job.deadline>now){
                     const auto seconds=(job.deadline-now+999)/1000;
                     status=to_wstring(seconds)+L" 秒";
-                    // Coalesce all visible jobs onto the first running row's
-                    // next second boundary. No timer for empty or hidden pages.
-                    if(!detail && !hidden && !nextCountdown)
-                        nextCountdown=job.deadline-(seconds-1)*1000;
                 }else if(now)status=L"即将解除";
             }
             badge(rr,status,t.warn,t.warnBg);
@@ -278,6 +280,27 @@ void Window::row(int pos,Box r,bool recordHit){
     g.icon(page==Connections?glyph::more:glyph::next,box(x+span-49,r.top,39,height(r)),page==Connections?18:14,t.muted);
 }
 
+// Only group close display changes. Never move an expiry or the underlying
+// job deadline. A single pair keeps its exact, independent wake times.
+static ULONGLONG countdownWake(std::span<const Task> visible,ULONGLONG now){
+    auto boundary=[now](ULONGLONG deadline){return now+1+(deadline-now-1)%1000;};
+    ULONGLONG first=0,expires=0;
+    int running=0;
+    for(const auto& task:visible)if(task.active && task.deadline>now){
+        const auto at=boundary(task.deadline);
+        if(!first || at<first)first=at;
+        if(!expires || task.deadline<expires)expires=task.deadline;
+        ++running;
+    }
+    if(running<3)return first;
+    const auto limit=std::min(first+90,expires);
+    ULONGLONG wake=first;
+    for(const auto& task:visible)if(task.active && task.deadline>now){
+        const auto at=boundary(task.deadline);
+        if(at<=limit)wake=std::max(wake,at);
+    }
+    return wake;
+}
 void Window::table(float y){
     float bottom=h-20;
     g.pill(box(x,y,span,bottom-y),22,t.surface);
@@ -306,10 +329,15 @@ void Window::table(float y){
     fitRestoredRules=false;
     float rh=avail/capacity;
     int n=std::min(capacity,count()-offset);
+    const auto now=page==Rules && offset<int(tasks.size())?pauseClockMs():0;
+    if(now && !detail && !hidden){
+        const auto visible=std::span(tasks).subspan(offset,std::min(n,int(tasks.size())-offset));
+        nextCountdown=countdownWake(visible,now);
+    }
     for(int i=0;i<n;i++){
         float topY=y+i*rh;
         if(i) g.line(x+20,std::floor(topY)+.5f,x+span-20,std::floor(topY)+.5f,t.divider);
-        row(offset+i,rowBounds(x,topY,span,rh,scale));
+        row(offset+i,rowBounds(x,topY,span,rh,scale),true,now);
     }
     if(page==Rules && !error.empty()) button(FetchRules,box(x+span-236,h<630?53.f:64.f,228,36),glyph::shield,L"以管理员身份查看规则",2);
     if(!count()){
@@ -318,7 +346,8 @@ void Window::table(float y){
         const bool failed=!error.empty();
         const auto name=retry?L"列表生成失败":failed?(page==Rules?L"规则读取失败":L"连接读取失败"):
             page==Rules?L"暂无拦截规则":L"没有匹配的结果";
-        auto description=retry?L"内存不足，请更换筛选条件或按 F5 重试。":
+        auto description=retry && pendingEdit?L"暂时无法读取搜索文字，请重新输入或按 F5 重试。":
+                    retry?L"内存不足，请更换筛选条件或按 F5 重试。":
                     failed?error:page==Rules?wstring(L"打开一条连接的详情，选择要阻止的目标或程序。"):
                     wstring(L"请更换搜索内容或筛选条件。");
         g.icon(page==Rules?glyph::shield:glyph::search,box(x,center-60,span,40),31,t.primary);
@@ -388,26 +417,29 @@ void Window::drawPatch(std::span<const int> changed,bool cards,bool footer){
             (h<576?66.f:h<630?163.f:h<680?181.f:198.f);
         const float y=top+66+38;
         const float rh=(foot-y)/capacity;
-        const auto [first,last]=std::minmax_element(changed.begin(),changed.end());
-        // The two extra pixels restore fractional row boundaries at non-96 DPI.
-        // Clipping the adjacent rows avoids seams when the hover moves.
-        // Leave the header and footer untouched, including fractional edges.
-        const float start=std::max(std::ceil(y*scale)/scale,y+*first*rh-2);
-        const float end=std::min(std::floor(foot*scale)/scale,y+(*last+1)*rh+2);
-        Clip rows(g,{x+4,start,x+span-4,end});
-        g.rect(box(x,y-5,span,foot-y+10),t.surface);
-        const int from=std::max(0,*first-1),until=std::min(n,*last+2);
-        for(int i=from;i<until;++i){
-            const float topY=y+i*rh;
-            if(i)g.line(x+20,std::floor(topY)+.5f,x+span-20,std::floor(topY)+.5f,t.divider);
-            const auto bounds=rowBounds(x,topY,span,rh,scale);
-            row(offset+i,bounds,false);
+        // Both callers supply sorted row indices. Share a clip for nearby
+        // changes, but skip untouched rows between distant changes.
+        while(!changed.empty()){
+            size_t used=1;
+            while(used<changed.size() && changed[used]-changed[used-1]<=3)++used;
+            const int first=changed.front(),last=changed[used-1];
+            changed=changed.subspan(used);
+            // Restore fractional edges without touching the header/footer.
+            const float start=std::max(std::ceil(y*scale)/scale,y+first*rh-2);
+            const float end=std::min(std::floor(foot*scale)/scale,y+(last+1)*rh+2);
+            Clip rows(g,{x+4,start,x+span-4,end});
+            g.rect(box(x,y-5,span,foot-y+10),t.surface);
+            const int from=std::max(0,first-1),until=std::min(n,last+2);
+            for(int i=from;i<until;++i){
+                const float topY=y+i*rh;
+                if(i)g.line(x+20,std::floor(topY)+.5f,x+span-20,std::floor(topY)+.5f,t.divider);
+                row(offset+i,rowBounds(x,topY,span,rh,scale),false);
+            }
+            // Match render(): the separator and focus ring can share pixels.
+            const int selectedRow=focus-Row;
+            if(selectedRow>=from && selectedRow<until)
+                g.border(rowBounds(x,y+selectedRow*rh,span,rh,scale),9,t.primary,2);
         }
-        // Match render(): at fractional scales a separator and the adjacent
-        // focus ring can share pixels, so paint the ring last in both paths.
-        const int selectedRow=focus-Row;
-        if(selectedRow>=from && selectedRow<until)
-            g.border(rowBounds(x,y+selectedRow*rh,span,rh,scale),9,t.primary,2);
     }
     if(footer){
         // The PID chip and paging controls are outside the two text areas.

@@ -25,11 +25,11 @@ namespace icm {
 // Pixel equivalence is tested separately by the preview renderer.
 struct TestCanvas {
     enum Fault { None, Attach, Begin, End, Allocation } fault{};
-    int starts{},ends{},clips{};
+    int starts{},ends{},clips{},appIcons{};
     bool projectionWarning{};
     bool retained{};
     int readOnlyBadge{};
-    std::wstring countdown;
+    std::wstring countdown,avatarInitial;
     bool customRange{},allRange{},hasId{};
     bool restrictedPath{},allApps{};
     Box warning{},exact{};
@@ -38,14 +38,14 @@ struct TestCanvas {
     void release() { retained=false; }
     bool begin(Color) {
         projectionWarning=false;
-        warning=exact={}; readOnlyBadge=0; countdown.clear();
+        warning=exact={}; readOnlyBadge=0; countdown.clear();avatarInitial.clear();
         customRange=allRange=hasId=false;
         restrictedPath=allApps=false;
         return beginUpdate();
     }
     bool beginUpdate() { if(fault!=Begin){++starts;return true;} release();return false; }
     bool end() { retained=fault!=End; ++ends; return retained; }
-    bool appIcon(const std::wstring&,Box) { return false; }
+    bool appIcon(const std::wstring&,Box) { ++appIcons;return false; }
     void clip(Box) { ++clips; }
     void unclip() { --clips; }
     void rect(Box,Color,float=1) {}
@@ -55,6 +55,7 @@ struct TestCanvas {
     void dot(float,float,float,Color) {}
     void text(std::wstring_view s,Box r,int,Color,Align=Left,bool=false) {
         if(fault==Allocation)throw std::bad_alloc{};
+        if(width(r)==24 && height(r)==24)avatarInitial=s;
         if(s==L"列表生成失败")projectionWarning=true;
         if(s==L"启用·只读")readOnlyBadge=1;
         if(s==L"停用·只读")readOnlyBadge=2;
@@ -96,11 +97,13 @@ struct Fixtures {
     UINT_PTR latestTimer{};
     bool denyRefreshTimer{},denyNoticeTimer{};
     bool denyPaintTimer{},denyFont{};
+    bool missingEdit{},denyLength{},denyText{},denyWrite{},truncateWrite{};
+    unsigned settingsReads{};
     unsigned invalidations{},fontCreates{},fontDeletes{};
     RECT client{0,0,1180,746};
     UINT dpi=96;
     HWND sendingTray{};
-    unsigned receivedInspects{};
+    unsigned receivedInspects{},pauseAlerts{};
     wstring error, editText, clipboard;
     Window* reentrant{};
     std::function<void(Window&,int)> beforeRulesReturn;
@@ -121,11 +124,26 @@ UINT_PTR noTimer(HWND,UINT_PTR id,UINT,TIMERPROC) {
 }
 BOOL noKill(HWND,UINT_PTR) { return TRUE; }
 SHORT noKey(int key) { return key==VK_SHIFT && fixture.shift ? -1 : 0; }
-void changeText(HWND h,LPCWSTR text) {
-    if(!h)return;
+template<class... Args> HWND testCreate(Args...){
+    return fixture.missingEdit?nullptr:reinterpret_cast<HWND>(fixture.reentrant);
+}
+int fieldLength(){
+    if(fixture.denyLength){SetLastError(ERROR_INVALID_WINDOW_HANDLE);return 0;}
+    return int(fixture.editText.size());
+}
+int getText(HWND,wchar_t* dst,int n){
+    if(fixture.denyText){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return 0;}
+    auto count=fixture.editText.copy(dst,n-1);
+    dst[count]=0;
+    return int(count);
+}
+BOOL changeText(HWND h,LPCWSTR text) {
+    if(!h || fixture.denyWrite)return FALSE;
     fixture.editText=text;
+    if(fixture.truncateWrite && *text){fixture.truncateWrite=false;fixture.editText.pop_back();}
     reinterpret_cast<Window*>(h)->onMessage(WM_COMMAND,MAKEWPARAM(0,EN_CHANGE),
                                             reinterpret_cast<LPARAM>(h));
+    return TRUE;
 }
 }
 
@@ -136,9 +154,12 @@ void changeText(HWND h,LPCWSTR text) {
 #define GetWindowThreadProcessId(h,owner) (*(owner)=100u,1u)
 #define GetProcessId(h) 100u
 #define SetWindowTextW changeText
-#define GetWindowTextLengthW(h) int(fixture.editText.size())
-#define GetWindowTextW(h,buf,n) int(fixture.editText.copy(buf,n))
+#define GetWindowTextLengthW(h) fieldLength()
+#define GetWindowTextW getText
+#define CreateWindowExW testCreate
+#define GetPrivateProfileIntW(section,key,fallback,file) ((void)(key),(void)(fallback),++fixture.settingsReads,1u)
 #define ReplyMessage(result) ((void)0)
+#define PostMessageW(w,m,p,l) ((void)((w)==fixture.sendingTray && (m)==pauseFailed && ++fixture.pauseAlerts))
 #define SetFocus(h) ((void)0)
 #define SetCapture(h) ((void)0)
 #define GetCapture() nullptr
@@ -173,6 +194,8 @@ static HANDLE captureCopy(HANDLE data){
 #define PostQuitMessage(code) ((void)0)
 #define project(...) (fixture.failProjection?throw std::bad_alloc{}:project(__VA_ARGS__))
 #include "../src/ui.cpp"
+#undef GetPrivateProfileIntW
+#undef CreateWindowExW
 #undef project
 #undef SendMessageW
 #undef DeleteObject
@@ -199,6 +222,7 @@ static HANDLE captureCopy(HANDLE data){
 #undef SetCapture
 #undef SetFocus
 #undef ReplyMessage
+#undef PostMessageW
 #undef GetWindowTextW
 #undef GetWindowTextLengthW
 #undef SetWindowTextW
@@ -212,6 +236,7 @@ static HANDLE captureCopy(HANDLE data){
 
 namespace icm {
 ULONGLONG readPauseDeadline(const Job&) { return fixture.deadline; }
+bool requestOwnedTrayExit(HANDLE) { return true; }
 LRESULT receiveInspect(WPARAM,LPARAM request,wstring& path,HWND sender,bool closing) {
     if(!sender || sender!=fixture.sendingTray)return FALSE;
     if(closing)return request?openUnavailable:FALSE;
@@ -248,7 +273,8 @@ std::vector<Rule> listRules(wstring& error) {
     }else error.clear();
     return fixtureRules(fixture.rules);
 }
-wstring launchAction(HWND,Op op,const Connection& c,const wstring&,Job& job) {
+wstring launchAction(HWND,Op op,const Connection& c,const wstring&,Job& job,bool& cancelled) {
+    cancelled=false;
     ++fixture.requests;
     fixture.lastOp=op;
     if(!fixture.duringLaunch)return L"Simulated request";
@@ -256,7 +282,7 @@ wstring launchAction(HWND,Op op,const Connection& c,const wstring&,Job& job) {
     fixture.duringLaunch=nullptr;
     job.connection=c;job.op=op;
     action(*fixture.reentrant);
-    if(fixture.cancelLaunch)return L"Cancelled";
+    if(fixture.cancelLaunch){cancelled=true;return L"Cancelled";}
     job.process=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     CHECK(job.process);
     if(op==Op::Pause){
@@ -266,9 +292,9 @@ wstring launchAction(HWND,Op op,const Connection& c,const wstring&,Job& job) {
     }
     return {};
 }
-wstring openRuleViewer(HWND,HANDLE& process) {
+wstring openRuleViewer(HWND,HANDLE& process,bool& cancelled) {
     Job job;
-    auto why=launchAction(nullptr,Op::Remove,{},{},job);
+    auto why=launchAction(nullptr,Op::Remove,{},{},job,cancelled);
     process=job.process;
     return why;
 }
@@ -466,6 +492,100 @@ void failedRefreshTimer() {
     }
 }
 
+void createWithFailures(){
+#if defined(ICM_TEST_ALLOCATIONS) && !defined(ICM_INSTALLED)
+    // First use of the settings path fails. Its next initialization retries.
+    {
+        Window app;fixture={};fixture.reentrant=&app;
+        denyNext=true;
+        CHECK(app.onMessage(WM_CREATE,0,0)==0 && !denyNext);
+        CHECK(!app.darkMode && !app.accent && app.period==1 && !fixture.settingsReads);
+        CHECK(app.toast.find(L"默认设置")!=wstring::npos && app.edit);
+    }
+#endif
+    for(int mode:{0,1,2}){
+        Window app;fixture={};fixture.reentrant=&app;
+        app.query=app.inspectPath=L"C:\\Example\\Demo.exe";
+        fixture.missingEdit=mode==0;
+        fixture.denyWrite=mode==1;
+        const auto result=app.onMessage(WM_CREATE,0,0);
+#ifndef ICM_INSTALLED
+        CHECK(app.darkMode && app.accent==1 && fixture.settingsReads==3);
+#endif
+        if(mode<2)CHECK(result==-1 && !fixture.scans && !fixture.refreshTimers);
+        else CHECK(!result && fixture.editText==app.query && fixture.scans==1);
+    }
+}
+void fieldFailures(){
+    for(bool length:{true,false}){
+        Window app;setup(app);
+        app.edit=reinterpret_cast<HWND>(&app);
+        fixture.denyLength=length;fixture.denyText=!length;
+        changeText(app.edit,L":30001");
+        CHECK(app.pendingEdit && !app.count() && app.hits.empty());
+        app.key(VK_F5);paint(app);
+        CHECK(app.pendingEdit && app.g.projectionWarning && !app.hasControl(Row));
+        fixture.denyLength=fixture.denyText=false;
+        app.key(VK_F5);paint(app);
+        CHECK(!app.pendingEdit && app.query==fixture.editText && app.count()==1);
+        fixture.denyText=true;
+        changeText(app.edit,L"");CHECK(app.pendingEdit && !app.count());
+        fixture.denyText=false;
+        app.choose(Clear);
+        CHECK(!app.pendingEdit && app.query.empty() && app.count()==32);
+    }
+    Window app;setup(app);
+    app.edit=reinterpret_cast<HWND>(&app);
+    changeText(app.edit,L":30001");
+    const auto old=app.query;
+    const wstring path=L"C:\\Example\\Demo.exe";
+    for(bool truncate:{true,false}){
+        fixture.denyWrite=!truncate;fixture.truncateWrite=truncate;
+        app.show(path);
+        CHECK(app.query==old && app.inspectPath.empty() && !app.toast.empty() && !app.writingEdit);
+        CHECK(fixture.editText==old && (app.pendingEdit?!app.count():app.count()==1));
+        fixture.denyWrite=false;
+        app.key(VK_F5);CHECK(app.count()==1 && app.query==fixture.editText);
+    }
+    app.show(path);
+    CHECK(app.inspectPath==path && app.query==path && fixture.editText==path);
+    fixture.denyWrite=true;
+    app.choose(Clear);
+    CHECK(app.query==path && app.pendingEdit && !app.count());
+    fixture.denyWrite=false;
+    app.choose(Clear);
+    CHECK(fixture.editText.empty() && app.query.empty() && app.inspectPath.empty() && app.count()==32);
+    // A hidden edit failure cannot block rule refresh or other non-search pages.
+    changeText(app.edit,L":30001");
+    fixture.denyText=true;
+    CHECK(app.go(Rules));
+    app.show(path);
+    CHECK(app.page==Rules && !app.pendingEdit && app.rules.size()==2);
+    fixture.rules.pop_back();
+    app.key(VK_F5);CHECK(fixture.ruleReads==2 && app.rules.size()==1);
+    CHECK(app.go(Settings));
+    app.show(path);CHECK(app.page==Settings && !app.pendingEdit);
+    fixture.denyText=false;
+    CHECK(app.go(Processes) && app.query.empty() && fixture.editText.empty());
+}
+void pendingSearchRollback(){
+    for(int mode:{0,1,2}){
+        Window app;setup(app);
+        app.edit=reinterpret_cast<HWND>(&app);
+        changeText(app.edit,L":30001");
+        fixture.denyText=true;
+        changeText(app.edit,L":30002");
+        CHECK(app.pendingEdit && app.query==L":30001" && !app.count());
+        if(mode==2){fixture.denyText=false;fixture.truncateWrite=true;}
+        if(mode==0)app.choose(Clear);
+        else app.show(L"C:\\Example\\Demo.exe");
+        CHECK(app.pendingEdit && fixture.editText==L":30002" && !app.count());
+        fixture.denyText=false;
+        app.key(VK_F5);
+        CHECK(!app.pendingEdit && app.query==fixture.editText && app.count()==1);
+        CHECK(app.source[app.view.rows.front()].localPort==30002);
+    }
+}
 void editTakesFocus() {
     for(Page page:{Connections,Processes}){
         Window app;
@@ -706,6 +826,79 @@ void staleRow() {
     }
 }
 
+void trayLabelAndAvatar(){
+    for(int size:{864,900,1039,1040,1180})for(int height:{520,746})for(bool icon:{false,true}){
+        Window app;app.w=float(size);app.h=float(height);
+        setup(app);task(app,0);
+        CHECK(std::count_if(app.hits.begin(),app.hits.end(),[](const Hit& hit){return hit.id==ToTray;})==1);
+        const int x=size<1040 || icon?43:103;
+        const int y=height-(size<1040?(icon?46:20):43);
+        CHECK(app.hit(float(x),float(y))==ToTray);
+        app.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,y));
+        app.onMessage(WM_LBUTTONUP,0,MAKELPARAM(x,y));
+        CHECK(app.hidden);
+    }
+    for(auto page:{Connections,Processes})for(auto initial:{L"A",L"测",L"\U0001F680",L"\U00020000"}){
+        Window app;setup(app,page,1);
+        fixture.rows[0].image={wstring(initial)+L".exe",L""};
+        app.key(VK_F5);paint(app);
+        CHECK(app.g.avatarInitial==initial);
+    }
+}
+void distantRows(){
+    for(auto page:{Connections,Processes}){
+        Window app;setup(app,page,80);
+        app.h=2160;paint(app);
+        CHECK(app.capacity>32 && app.capacity<=app.count());
+        app.setHover(Row);
+        for(int target:{Row+app.capacity-1,int(Row)}){
+            const auto icons=app.g.appIcons,starts=app.g.starts;
+            app.setHover(target);
+            CHECK(app.g.appIcons-icons==4 && app.g.starts==starts+1 && !app.g.clips);
+        }
+    }
+}
+void unchangedProcessRows() {
+    Window app;setup(app,Processes);
+    app.key(VK_DOWN);
+    paint(app);
+    const int icons=app.g.appIcons;
+    for(int i=0;i<10;++i){
+        for(auto& c:fixture.rows){++c.localPort;++c.remotePort;}
+        app.onMessage(WM_TIMER,1,0);
+        CHECK(app.focus==Row && app.g.appIcons==icons);
+    }
+    app.key(VK_RETURN);
+    CHECK(app.detail && app.chosen==fixture.rows.front());
+    app.closeDialog();paint(app);
+    app.key(VK_DOWN);paint(app);
+    const int before=app.g.appIcons;
+    fixture.rows.front().image={L"Changed.exe",L"C:\\Changed.exe"};
+    app.onMessage(WM_TIMER,1,0);
+    CHECK(app.g.appIcons>before);
+    ++fixture.rows.front().birth;
+    app.onMessage(WM_TIMER,1,0);
+    CHECK(app.focus==Nil);
+}
+
+void boundarySelection() {
+    for(Page page:{Connections,Processes,Rules})for(int kind=0;kind<4;++kind){
+        Window app;setup(app,page,4);
+        CHECK(!app.hasControl(Prev) && !app.hasControl(Next));
+        app.key(VK_DOWN);app.key(VK_DOWN);paint(app);
+        CHECK(app.focus==Row+1);
+        if(kind<2)app.key(kind?VK_PRIOR:VK_NEXT);
+        else{
+            const int direction=kind==2?1:-1;
+            app.onMessage(WM_MOUSEWHEEL,MAKEWPARAM(0,direction*(WHEEL_DELTA+30)),0);
+            CHECK(app.wheel==direction*30);
+        }
+        CHECK(app.focus==Row+1 && !app.offset && app.hasControl(Row+1));
+        app.key(VK_RETURN);
+        CHECK(app.detail && (page==Rules?app.selected.id==L"B":app.chosen.pid==101));
+    }
+}
+
 void scrollAndResize() {
     for(Page page:{Connections,Processes}) {
         Window app;
@@ -817,6 +1010,75 @@ void reopenDuringRefresh() {
     }
 }
 
+void latestNavigation(){
+    for(auto target:{Connections,Processes,Rules,Settings})for(bool clickLast:{false,true}){
+        Window app;setup(app,Rules);
+        fixture.reentrant=&app;
+        fixture.sendingTray=reinterpret_cast<HWND>(123);
+        fixture.beforeRulesReturn=[=](Window& w,int){
+            const auto inspect=[&]{
+                CHECK(w.onMessage(WM_COPYDATA,123,1)==TRUE);
+                CHECK(!w.deferredInspect.empty());
+            };
+            if(clickLast)inspect();
+            paint(w);
+            const auto point=position(w,Nav+int(target));CHECK(point);
+            w.onMessage(WM_LBUTTONDOWN,MK_LBUTTON,point);
+            w.onMessage(WM_LBUTTONUP,0,point);
+            CHECK(w.page==target);
+            if(!clickLast)inspect();
+        };
+        app.key(VK_F5);
+        CHECK(!app.loading && app.deferredInspect.empty() && !app.deferredRestore);
+        CHECK(app.page==(clickLast?target:Connections) && app.inspectPath.empty()==clickLast);
+    }
+}
+void pendingSearchDuringRulesRead(){
+    for(auto target:{Connections,Processes})for(bool length:{false,true}){
+        Window app;setup(app);
+        app.edit=reinterpret_cast<HWND>(&app);
+        fixture.reentrant=&app;
+        fixture.beforeRulesReturn=[=](Window& w,int){
+            paint(w);
+            w.choose(Nav+int(target));
+            CHECK(w.page==target && w.loading && w.count()==32);
+            fixture.denyLength=length;fixture.denyText=!length;
+            changeText(w.edit,L"definitely-no-such-app");
+            CHECK(w.pendingEdit && !w.count());
+        };
+        app.go(Rules);fixture.reentrant=nullptr;
+        paint(app);
+        CHECK(app.pendingEdit && app.g.projectionWarning && !app.count() && !app.hasControl(Row));
+        fixture.denyLength=fixture.denyText=false;
+        for(int i=0;i<3;++i){
+            app.onMessage(WM_TIMER,1,0);paint(app);
+            CHECK(!app.pendingEdit && app.query==fixture.editText && !app.count() && !app.hasControl(Row));
+        }
+    }
+}
+void failedInspectDuringRulesRead(){
+    for(bool open:{false,true})for(int mode:{0,1,2}){
+        Window app;setup(app,Rules);
+        app.lastUpdate=L"previous";
+        app.edit=reinterpret_cast<HWND>(&app);
+        fixture.reentrant=&app;
+        fixture.beforeRulesReturn=[=](Window& w,int){
+            if(open){paint(w);w.choose(Row);paint(w);CHECK(w.detail && !w.hasControl(DeleteRule));}
+            fixture.rules.erase(fixture.rules.begin());
+            w.show(L"C:\\Example\\Demo.exe");
+            fixture.denyWrite=mode==0;
+            fixture.denyText=mode==1;
+            fixture.truncateWrite=mode==2;
+        };
+        app.key(VK_F5);fixture.reentrant=nullptr;
+        paint(app);
+        CHECK(app.page==Rules && !app.loading && !app.detail && !app.hasControl(DeleteRule));
+        CHECK(app.lastUpdate.size()==8 && app.lastUpdate!=L"previous");
+        CHECK(!app.toast.empty() && app.rules.size()==1 && app.rules.front().id==L"B");
+        app.choose(DeleteRule);
+        CHECK(!fixture.requests);
+    }
+}
 void switchDuringRulesRead() {
     for(bool frozen:{true,false})for(auto page:{Connections,Processes,Settings}) {
         Window app;
@@ -1442,6 +1704,79 @@ void resizeFont() {
     CHECK(app.font!=original && app.fontHeight==15 && fixture.fontDeletes==3);
 }
 #ifdef ICM_TEST_ALLOCATIONS
+void lowMemoryNavigation() {
+    for(bool deferred:{false,true}){
+        Window app;setup(app,Rules);
+        task(app,0);
+        fixture.rules.clear();
+        if(deferred){
+            fixture.reentrant=&app;
+            fixture.beforeRulesReturn=[](Window& w,int) {
+                fixture.reentrant=nullptr;
+                w.hide();w.show(L"C:\\Example\\Demo.exe");
+                denyNext=true;
+            };
+            app.refresh();
+        }else{
+            app.hide();
+            wstring path=L"C:\\Example\\Demo.exe";
+            denyNext=true;
+            app.show(std::move(path));
+        }
+        CHECK(!denyNext && !app.loading && !app.hidden && !app.deferredRestore);
+        CHECK(app.page==Rules && !app.toast.empty() && fixture.ruleReads==(deferred?3u:2u));
+        CHECK(app.count()==1 && !app.lastUpdate.empty());
+    }
+    {
+        Window app;setup(app,Processes);
+        app.choose(Row);paint(app);
+        const auto groups=app.view.groups.size();
+        CHECK(app.hasControl(ShowPid));
+        denyNext=true;
+        app.choose(ShowPid);
+        CHECK(!denyNext && app.detail && app.page==Processes && !app.processFilter.pid);
+        CHECK(app.view.groups.size()==groups && !app.toast.empty() && !app.loading);
+        paint(app);app.choose(ShowPid);
+        CHECK(!app.detail && app.page==Connections && app.count()==1 && app.processFilter.pid==100);
+    }
+    {
+        Window app;setup(app,Rules);
+        fixture.reentrant=&app;
+        fixture.rules.clear();
+        fixture.beforeRulesReturn=[](Window& w,int){
+            w.show(L"C:\\Example\\Demo.exe");
+            denyNext=true;
+        };
+        app.key(VK_F5);
+        fixture.reentrant=nullptr;
+        CHECK(!denyNext && !app.loading && app.deferredInspect.empty() && !app.toast.empty());
+        CHECK(app.page==Rules && app.inspectPath.empty() && app.query.empty());
+        const auto reads=fixture.ruleReads;
+        app.key(VK_F5);
+        CHECK(fixture.ruleReads==reads+1 && app.rules.empty());
+        app.show(L"C:\\Example\\Demo.exe");
+        CHECK(app.page==Connections && !app.loading && app.query==app.inspectPath && app.count()==32);
+    }
+}
+
+void lowMemoryCopy() {
+    for(int cmd:{CopyReport,ClipRuleName,ClipAddress}){
+        Window app;
+        setup(app,cmd==CopyReport?Settings:cmd==ClipRuleName?Rules:Connections);
+        if(cmd==ClipRuleName)app.rules.front().duplicateId=true;
+        app.choose(cmd==CopyReport?About:Row);paint(app);
+        tabTo(app,cmd);
+        fixture.clipboard.reserve(8192);
+        fixture.clipboard=L"original";
+        denyNext=true;
+        app.key(VK_RETURN);
+        CHECK(!denyNext && app.detail && fixture.clipboard==L"original");
+        CHECK(app.toast.find(L"复制失败")!=wstring::npos);
+        paint(app);tabTo(app,cmd);app.key(VK_RETURN);
+        CHECK(!fixture.clipboard.empty() && fixture.clipboard!=L"original");
+    }
+}
+
 void lowMemoryInput() {
     for(Page page:{Connections,Processes,Rules,Settings}){
         Window app;setup(app,page);
@@ -1495,6 +1830,29 @@ void lowMemoryLaunch() {
 }
 #endif
 
+void managementFailureCounts(){
+    for(int action:{Program,Pause,FetchRules})for(bool cancel:{false,true}){
+        Window app;setup(app,action==FetchRules?Rules:Connections);
+        if(action==FetchRules)app.error=L"Test read failure";
+        else app.choose(Row);
+        paint(app);
+        fixture.reentrant=&app;
+        fixture.cancelLaunch=cancel;
+        if(cancel)fixture.duringLaunch=[](Window&){};
+        app.choose(action);
+        CHECK(fixture.requests==1 && !app.awaitingConfirmation() && !app.toast.empty());
+        CHECK(app.jobFailures==unsigned(!cancel));
+        CHECK(app.noticeLevel==(cancel?NoticeLevel::Cancelled:NoticeLevel::Failed));
+    }
+    for(int mode:{0,1,2}){
+        Window app;setup(app,Rules);task(app,0,mode==2);
+        if(mode==1)CHECK(SetEvent(app.tasks.front().job.ready));
+        fixture.exitCode=2;
+        signalJob(app,app.tasks.front().job.process);
+        CHECK(app.jobFailures==unsigned(mode!=0));
+        CHECK(app.noticeLevel==(mode==0?NoticeLevel::Cancelled:NoticeLevel::PauseFailed));
+    }
+}
 void managementCompletion() {
     for(int action:{Terminate,Program,FetchRules})for(DWORD code:{0ul,1ul,2ul})
     for(bool detail:{false,true}){
@@ -1515,6 +1873,7 @@ void managementCompletion() {
         signalJob(app,app.pending);
         paint(app);
         const bool changed=action==FetchRules || (action==Program && code!=2);
+        CHECK(app.jobFailures==unsigned(code==1 || (code==2 && action==FetchRules)));
         CHECK(app.rulesDirty==(changed && detail));
         CHECK(fixture.ruleReads==reads+unsigned(changed&&!detail));
         if(action==FetchRules)CHECK(app.toast.find(L"查看器")!=wstring::npos);
@@ -1547,6 +1906,14 @@ void liveManagementReads() {
 }
 
 void simultaneousNotices() {
+    for(auto kind:{PendingKind::RuleChange,PendingKind::Viewer})for(bool together:{true,false}){
+        Window w;setup(w);task(w,0);
+        w.pending=event();w.pendingKind=kind;fixture.exitCode=1;
+        if(together)CHECK(SetEvent(w.pending));
+        signalJob(w,w.tasks.front().job.process);
+        if(!together)signalJob(w,w.pending);
+        CHECK(w.jobFailures==2 && w.toast.find(L"临时阻断进程异常退出")!=wstring::npos);
+    }
     for(DWORD code:{0ul,1ul,2ul})for(bool active:{true,false}){
         Window app;setup(app);
         task(app,0,active);
@@ -1582,6 +1949,32 @@ void stableRuleSelection() {
     }
 }
 void jobNoticeLifetime() {
+    for(DWORD code:{0ul,1ul}){
+        Window app;setup(app);task(app,0);
+        app.host=event();
+        app.hide();
+        fixture.sendingTray=reinterpret_cast<HWND>(&app);
+        fixture.exitCode=code;
+        signalJob(app,app.tasks.front().job.process);
+        CHECK(app.tasks.empty() && app.closing && fixture.pauseAlerts==code);
+    }
+    for(bool active:{false,true})for(DWORD code:{0ul,2ul}){
+        Window app;setup(app,Rules);task(app,0,active);
+        if(active){paint(app);app.choose(Row);paint(app);CHECK(app.hasControl(Resume));}
+        CHECK(SetEvent(app.tasks[0].job.ready));
+        fixture.exitCode=1;
+        signalJob(app,app.tasks[0].job.process);
+        CHECK(app.tasks.empty() && !app.detail && app.toast.find(L"异常退出")!=wstring::npos);
+        const auto timer=app.noticeTimer;
+        app.pending=event();fixture.exitCode=code;
+        signalJob(app,app.pending);
+        CHECK(app.noticeTimer==timer && app.toast.find(L"异常退出")!=wstring::npos);
+        paint(app);
+        CHECK(!app.hasControl(Resume));
+        app.onMessage(WM_TIMER,timer,0);
+        app.pending=event();fixture.exitCode=2;signalJob(app,app.pending);
+        CHECK(app.toast==L"操作已取消");
+    }
     for(Page page:{Connections,Processes,Rules}){
         Window app;setup(app,page);
         task(app,0);task(app,1,false);
@@ -1653,7 +2046,40 @@ void confirmAcrossPages() {
     }
 }
 
+void staggeredCountdown(){
+    for(int spacing:{0,1,39}){
+        Window app;setup(app,Rules);app.h=1440;
+        for(unsigned i=0;i<24;++i){task(app,i);app.tasks.back().deadline+=i*spacing;}
+        paint(app);CHECK(app.capacity>=24);
+        const auto end=fixture.now+10000;
+        int wakes=0;
+        while(fixture.now<end){
+            const auto wait=app.countdownWait(fixture.now);
+            DWORD first=1000;
+            for(const auto& job:app.tasks)first=std::min(first,DWORD(1+(job.deadline-fixture.now-1)%1000));
+            CHECK(wait>=first && wait<=first+90);
+            fixture.now+=wait;
+            CHECK(app.countdownWait(fixture.now)==INFINITE);
+            paint(app);
+            ++wakes;
+        }
+        CHECK(wakes<=(spacing?90:10));
+        fixture.now=fixture.deadline-1;
+        paint(app);CHECK(app.countdownWait(fixture.now)==1);
+    }
+}
 void countdownDeadline() {
+    for(unsigned shift:{0u,1u,510u,990u})for(bool reverse:{false,true}){
+        Window w;setup(w,Rules);task(w,0);task(w,1);
+        w.tasks[reverse?0:1].deadline+=shift;
+        paint(w);
+        const auto ms=shift?shift:1000u;
+        CHECK(w.countdownWait(fixture.now)==ms);
+        fixture.now+=ms;
+        CHECK(w.countdownWait(fixture.now)==INFINITE && !w.nextCountdown);
+        paint(w);
+        CHECK(w.countdownWait(fixture.now)==1000-shift);
+    }
     Window app;
     setup(app,Rules);
     task(app,0,false);
@@ -1930,6 +2356,16 @@ int main(int argc,char** argv) {
 #endif
     if(argc!=1)return 2;
     const struct { const char* name; void (*test)(); } cases[]={
+        {"settings allocation failure, missing edit and initial text failure",createWithFailures},
+        {"verified search reads, writes and recovery",fieldFailures},
+        {"preserve uncommitted text on failed clear or inspection",pendingSearchRollback},
+        {"search read failure during rule enumeration and timer recovery",pendingSearchDuringRulesRead},
+        {"failed inspection still revalidates the latest rules",failedInspectDuringRulesRead},
+        {"tray label hit area and UTF-16 avatar fallback",trayLabelAndAvatar},
+        {"count launch failures and distinguish cancellation before readiness",managementFailureCounts},
+        {"latest click or inspect during rule enumeration",latestNavigation},
+        {"distant hover repaints only adjacent rows",distantRows},
+        {"bounded coalescing of dense countdowns",staggeredCountdown},
         {"matching mouse buttons and capture loss",mousePairs},
         {"inspect during shutdown",inspectDuringShutdown},
         {"replacement notice survives stale timers and held clicks",replacementNotice},
@@ -1941,7 +2377,11 @@ int main(int argc,char** argv) {
         {"failed frame cancels pending input",failedFrameInput},
         {"failed paint timer recovery without unrelated input",paintTimerRecovery},
         {"reuse search font and retain it on failure",resizeFont},
+        {"process socket churn skips unchanged rows and retains action identity",unchangedProcessRows},
+        {"no-op paging and wheel preserve keyboard target",boundarySelection},
 #ifdef ICM_TEST_ALLOCATIONS
+        {"low memory during deferred inspection and process navigation",lowMemoryNavigation},
+        {"clipboard text allocation failure and retry",lowMemoryCopy},
         {"allocation failure during search or selection and allocation-free tab",lowMemoryInput},
         {"pause allocation failure before and after launch",lowMemoryLaunch},
 #endif

@@ -7,6 +7,7 @@
 
 #include <limits>
 #include <memory>
+#include <new>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -163,10 +164,14 @@ wstring ruleDetails(const Rule& rule) {
     return text;
 }
 
-int fail(const wstring& error, bool english = false) {
-    MessageBoxW(nullptr, error.c_str(), english ? L"ICM · Removal incomplete" : L"ICM · 操作未完成",
+int fail(const wchar_t* error, bool english = false) {
+    MessageBoxW(nullptr, error, english ? L"ICM · Removal incomplete" : L"ICM · 操作未完成",
                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
     return 1;
+}
+
+int fail(const wstring& error, bool english = false) {
+    return fail(error.c_str(), english);
 }
 
 // Return the helper exit code for a failure or refusal. Only IDYES proceeds.
@@ -269,9 +274,14 @@ int pauseConfirmed(const Connection& c, wchar_t** args) {
         if (error.empty()) {
             const auto now = pauseClockMs();
             if (clock.view && now) *clock.view = now + pauseDurationMs;
-            if (!SetEvent(ready.get()) ||
-                WaitForMultipleObjects(3, signals, FALSE, pauseDurationMs) == WAIT_FAILED)
+            if (!SetEvent(ready.get()))
                 error = L"恢复通道异常，已提前结束临时阻断。";
+            else if (WaitForMultipleObjects(3, signals, FALSE, pauseDurationMs) == WAIT_FAILED) {
+                // The controller now tracks the pause by this process handle.
+                // Unwind the filter and exit immediately so the controller
+                // can report the failure without a stale Resume button.
+                return 1;
+            }
         }
     } // Release WFP filters before displaying any error.
     return finish(error);
@@ -291,7 +301,9 @@ ULONGLONG readPauseDeadline(const Job& job) {
     return now && deadline <= now + pauseDurationMs ? deadline : 0;
 }
 
-wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& ruleId, Job& job) {
+wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& ruleId,
+                     Job& job, bool& cancelled) {
+    cancelled = false;
     if (job.process || job.stop || job.ready) return L"已有操作正在处理。";
     wstring args = L"--manage " + to_wstring(static_cast<unsigned>(op));
     Handle stop(nullptr, CloseHandle), ready(nullptr, CloseHandle);
@@ -336,20 +348,23 @@ wstring launchAction(HWND owner, Op op, const Connection& c, const wstring& rule
     // Copy the submitted row before the selection can change or handles
     // are released into the job.
     Connection submitted = c;
-    if (!ShellExecuteExW(&launch) || !launch.hProcess) {
-        DWORD code = GetLastError();
-        if (code == ERROR_CANCELLED) return L"已取消管理员授权。";
+    const auto started = ShellExecuteExW(&launch);
+    if (!started || !launch.hProcess) {
+        const DWORD code = started ? ERROR_INVALID_HANDLE : GetLastError();
+        cancelled = code == ERROR_CANCELLED;
+        if (cancelled) return L"已取消管理员授权。";
         return L"无法以管理员身份启动 ICM（" + to_wstring(code) + L"）。";
     }
     job = {launch.hProcess, stop.release(), ready.release(), op, std::move(submitted), std::move(timing)};
     return {};
 }
 
-int manage(int argc, wchar_t** argv, bool english) {
+int manage(int argc, wchar_t** argv, bool english) try {
     unsigned action{};
     if (argc < 4 || wstring_view(argv[1]) != L"--manage" || !parse(argv[2], action) ||
         action > static_cast<unsigned>(Op::Remove)) return fail(invalid);
-    if (!elevated()) return fail(L"请在 ICM 主窗口发起操作并允许管理员授权。");
+    if (!elevated()) return fail(english ? L"Start the operation from ICM and approve the administrator prompt."
+                                        : L"请在 ICM 主窗口发起操作并允许管理员授权。", english);
     auto op = static_cast<Op>(action);
     if (op == Op::Remove) return argc == 4 ? removeConfirmed(argv[3], english) : fail(invalid);
     if (argc != (op == Op::Pause ? 15 : 12)) return fail(invalid);
@@ -383,6 +398,10 @@ int manage(int argc, wchar_t** argv, bool english) {
             return fail(stale);
     } else if (!isCurrent(c)) return fail(stale);
     return finish(addRule(rule));
+} catch (const std::bad_alloc&) {
+    // An error can also occur after confirmation. Do not repeat the action.
+    return fail(english ? L"Not enough memory. Check the firewall rules before trying again."
+                        : L"内存不足，请检查当前状态后再重试。", english);
 }
 
 } // namespace icm

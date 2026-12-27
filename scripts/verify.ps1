@@ -33,7 +33,9 @@ function Test-ICMArtifactRole([string]$Path, [switch]$Installer) {
             if ($Installer) {
                 if ($text.Contains('Inno Setup Setup Data (')) { return $true }
             } else {
-                if ($text -cmatch 'ICM\.Network\.(Tray|Window)\.1\.(Development|Installed|Portable\.Test)') {
+                # Older preview builds had the portable channel markers too.
+                if ($text -cmatch 'ICM\.Network\.(Tray|Window)\.1\.(Development|Installed|Preview|Portable\.Test)' -or
+                    $text.Contains("--preview`0") -or $text.Contains("--soak`0")) {
                     return $false
                 }
                 $tray = $tray -or $text.Contains("ICM.Network.Tray.1.Portable`0")

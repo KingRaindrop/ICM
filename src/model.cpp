@@ -295,6 +295,7 @@ View project(const std::vector<Connection>& source, const wstring& query,
             decltype(image) match;
         };
         std::unordered_map<unsigned, Bucket> buckets;
+        std::size_t matches = 0;
         for (std::size_t i = 0; i < source.size(); ++i) {
             const auto& c = source[i];
             tally(c);
@@ -302,7 +303,10 @@ View project(const std::vector<Connection>& source, const wstring& query,
             auto& bucket = buckets[c.pid];
             // The representative and counts always cover the entire process.
             auto& g = bucket.group;
-            if (!bucket.matched) bucket.matched = bucket.match.matches(c, search);
+            if (!bucket.matched && bucket.match.matches(c, search)) {
+                bucket.matched = true;
+                ++matches;
+            }
             if (!g.total || defaultOrder(c, source[g.first])) g.first = i;
             ++g.total;
             g.tcp += c.tcp;
@@ -310,7 +314,7 @@ View project(const std::vector<Connection>& source, const wstring& query,
             g.established += established(c);
         }
         view.processes = static_cast<unsigned>(buckets.size());
-        view.groups.reserve(buckets.size());
+        view.groups.reserve(matches);
         for (const auto& [pid, bucket] : buckets) {
             if (bucket.matched) view.groups.push_back(bucket.group);
         }

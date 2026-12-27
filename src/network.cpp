@@ -139,17 +139,32 @@ bool growTable(std::vector<std::byte>& buffer, DWORD size) {
     return true;
 }
 
+template<bool Tcp, bool V6>
+DWORD queryTable(void* buffer, DWORD* size) {
+    constexpr auto family = V6 ? AF_INET6 : AF_INET;
+    if constexpr (Tcp)
+        return GetExtendedTcpTable(buffer, size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0);
+    else
+        return GetExtendedUdpTable(buffer, size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
+}
+
+// A size probe is only a hint. The real reads below still validate each
+// table and sample its process identities in the original order.
+template<bool Tcp, bool V6, class Table>
+size_t estimateTableRows() {
+    DWORD bytes = 0;
+    constexpr auto header = offsetof(Table, table);
+    if (queryTable<Tcp, V6>(nullptr, &bytes) != ERROR_INSUFFICIENT_BUFFER || bytes < header)
+        return 0;
+    return (bytes - header) / sizeof(Table::table[0]);
+}
+
 template<bool Tcp, bool V6, class Table, class Visitor>
 DWORD visitTable(std::vector<std::byte>& buffer, unsigned onlyPid, Visitor& visit) {
-    constexpr auto family = V6 ? AF_INET6 : AF_INET;
     constexpr int attempts = 5;
     for (int attempt = 1; ; ++attempt) {
         DWORD size = static_cast<DWORD>(buffer.size());
-        DWORD result;
-        if constexpr (Tcp)
-            result = GetExtendedTcpTable(buffer.data(), &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0);
-        else
-            result = GetExtendedUdpTable(buffer.data(), &size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
+        const DWORD result = queryTable<Tcp, V6>(buffer.data(), &size);
         if (result == ERROR_INSUFFICIENT_BUFFER) {
             if (attempt == attempts) return result;
             if (!growTable(buffer, size)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -167,7 +182,7 @@ DWORD visitTable(std::vector<std::byte>& buffer, unsigned onlyPid, Visitor& visi
         for (DWORD i = 0; i < table->dwNumEntries; ++i) {
             const auto& row = table->table[i];
             if (!onlyPid || row.dwOwningPid == onlyPid) {
-                if (!visit(endpoint<Tcp, V6>(row, local))) break;
+                if (!visit(endpoint<Tcp, V6>(row, local), table->dwNumEntries - i)) break;
             }
         }
         return NO_ERROR;
@@ -192,7 +207,7 @@ bool matchesCurrent(const Connection& c, HANDLE process) {
     if (!c.pid || !c.birth || !hasAddresses(c) || creationTime(process) != c.birth) return false;
     bool found = false;
     std::vector<std::byte> buffer(16384);
-    auto error = visitEndpoints(buffer, c.tcp, c.v6, c.pid, [&](const Connection& now) {
+    auto error = visitEndpoints(buffer, c.tcp, c.v6, c.pid, [&](const Connection& now, DWORD) {
         found = now.state == c.state && now.localPort == c.localPort && now.remotePort == c.remotePort
             && now.local == c.local && now.remote == c.remote;
         return !found;
@@ -206,16 +221,67 @@ struct ScanBuffers {
     unsigned long long generation{};
     size_t reserveRows{256};
     size_t previousRows{};
+    unsigned sparseScans{};
+    static constexpr size_t maxHint = 16 * 1024 * 1024 / sizeof(Connection);
+
+    void compactProcesses() {
+        // Erasing stale PIDs does not shrink the bucket array on MSVC.
+        // Ignore short dips and keep the live images and their refresh times.
+        if (processes.bucket_count() < 1024 || processes.size() >= processes.bucket_count() / 8) {
+            sparseScans = 0;
+            return;
+        }
+        if (++sparseScans < 4) return;
+        sparseScans = 0;
+        try {
+            decltype(processes) smaller;
+            smaller.reserve(processes.size());
+            smaller.insert(processes.begin(), processes.end());
+            processes.swap(smaller);
+        } catch (const std::bad_alloc&) {
+            // Compaction is optional. Retry after another four sparse scans.
+        }
+    }
 
     void recordSize(size_t rows) {
         // Beyond the normal 16K hint, require two consecutive large scans.
         // Cap speculative row storage at 16 MiB and shrink on the first drop.
-        constexpr size_t maxRows = 16 * 1024 * 1024 / sizeof(Connection);
         const auto confirmed = std::min(rows, previousRows);
         reserveRows = confirmed > 16384
-            ? std::min(confirmed + confirmed / 8, maxRows)
+            ? std::min(confirmed + confirmed / 8, maxHint)
             : std::clamp<size_t>(rows + rows / 8, 64, 16384);
         previousRows = rows;
+    }
+
+    void growRows(std::vector<Connection>& rows, size_t remaining, unsigned tableIndex) {
+        // The table bounds have been checked. Grow by its remaining rows
+        // instead of a geometric step which could greatly exceed the data.
+        if (remaining > rows.max_size() - rows.size()) throw std::bad_alloc{};
+        const auto needed = rows.size() + remaining;
+        // On large reads, use current table sizes even on a cold start.
+        // Wait for the whole estimate to fit the speculative budget instead
+        // of reserving a near-full vector that the next table must copy.
+        size_t hint = rows.empty() ? reserveRows : 0;
+        if (tableIndex < 4 && std::max(needed, hint) >= 32768) {
+            size_t extra = 0;
+            if (tableIndex < 2) extra += estimateTableRows<true, true, MIB_TCP6TABLE_OWNER_PID>();
+            if (tableIndex < 3) extra += estimateTableRows<false, false, MIB_UDPTABLE_OWNER_PID>();
+            extra += estimateTableRows<false, true, MIB_UDP6TABLE_OWNER_PID>();
+            // Later tables may change between sizing and reading. Leave
+            // headroom even when almost every row was in the first table.
+            const auto margin = (needed + extra) / 16;
+            hint = extra <= maxHint ? needed + std::min(maxHint, extra + margin) : 0;
+        }
+        if (hint > needed) {
+            try {
+                rows.reserve(hint);
+                return;
+            } catch (const std::bad_alloc&) {
+                reserveRows = 0;
+                previousRows = 0; // A smaller snapshot can still fit.
+            }
+        }
+        rows.reserve(needed);
     }
 };
 
@@ -229,13 +295,6 @@ std::vector<Connection> snapshot(std::wstring& error, ScanBuffers& buffers) {
     const auto generation = ++buffers.generation;
     const auto now = GetTickCount64();
     std::vector<Connection> result;
-    // The last snapshot may have been much larger. A refused hint must
-    // not prevent reading a small table that still fits in memory.
-    try {
-        result.reserve(buffers.reserveRows);
-    } catch (const std::bad_alloc&) {
-        buffers.previousRows = 0;
-    }
     unsigned table{};
     bool missingAddress{};
     struct Run {
@@ -243,7 +302,7 @@ std::vector<Connection> snapshot(std::wstring& error, ScanBuffers& buffers) {
         ProcessImage recovered;
     };
     std::optional<std::unordered_map<unsigned, Run>> changed;
-    auto collect = [&](Connection c) {
+    auto collect = [&](Connection c, DWORD remaining) {
         auto& info = buffers.processes[c.pid];
         // The four tables are independent OS snapshots. A PID can be reused
         // between them. Recheck once per PID per table, never once per socket.
@@ -273,6 +332,7 @@ std::vector<Connection> snapshot(std::wstring& error, ScanBuffers& buffers) {
         }
         c.birth = info.birth;
         c.image = info.image;
+        if (result.size() == result.capacity()) buffers.growRows(result, remaining, table);
         result.push_back(std::move(c));
         return true;
     };
@@ -335,6 +395,8 @@ std::vector<Connection> scanForDisplay(std::wstring& error) {
     buffers.recordSize(rows.size());
     if (buffers.table.capacity() > 256 * 1024 && rows.size() < buffers.table.capacity() / 128)
         cache.reset();
+    else
+        buffers.compactProcesses();
     return rows;
 }
 

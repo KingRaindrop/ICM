@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Exercise the real default build only in a new project with its own prior release.
+# Exercise development and preview builds in a new project with its own prior release.
 [CmdletBinding()]
 param()
 Set-StrictMode -Version Latest
@@ -53,31 +53,48 @@ try {
     $env:TEMP = $env:TMP = $work
     & (Join-Path $work 'build.cmd')
     if ($LASTEXITCODE -ne 0) { throw "Development build failed: $LASTEXITCODE" }
+    & (Join-Path $work 'build.cmd') preview
+    if ($LASTEXITCODE -ne 0) { throw "Preview build failed: $LASTEXITCODE" }
 } finally {
     $env:ICM_VERSION, $env:ICM_TEST_TAG, $env:TEMP, $env:TMP, $env:_ICM_BUILD_OWNER = $previous
 }
 $dev = Join-Path $work 'build\dev\ICM.exe'
-if ([Diagnostics.FileVersionInfo]::GetVersionInfo($dev).ProductVersion -cne $version) {
-    throw 'Unexpected development version'
-}
-$image = [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($dev))
-foreach ($prefix in 'ICM.Network.Tray.1','ICM.Network.Window.1','Local\ICM.Network.Tray.Start.1') {
-    if (!$image.Contains("$prefix.Development`0") -or $image.Contains("$prefix.Portable`0") -or $image.Contains("$prefix.Installed`0")) {
-        throw "Unexpected development channel for $prefix"
+$preview = Join-Path $work 'build\preview.exe'
+function Assert-BuildChannel([string]$Path, [string]$Expected) {
+    if ([Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion -cne $version) {
+        throw "Unexpected $Expected version"
+    }
+    $image = [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($Path))
+    foreach ($prefix in 'ICM.Network.Tray.1','ICM.Network.Window.1','Local\ICM.Network.Tray.Start.1') {
+        foreach ($channel in 'Development','Preview','Portable','Installed') {
+            if ($image.Contains("$prefix.$channel`0") -ne ($channel -ceq $Expected)) {
+                throw "Unexpected $Expected channel for $prefix"
+            }
+        }
     }
 }
+Assert-BuildChannel $dev Development
+Assert-BuildChannel $preview Preview
 Write-Host 'PASS  Isolated development tray class, window class and startup mutex'
+Write-Host 'PASS  Preview build has its own tray class, window class and startup mutex'
 
 # Validate the entire fixture before removing a single byte. Never discover
 # cleanup candidates by recursively enumerating a directory after a build.
 $dirs.Add((Join-Path $work 'build'))
 $devDir = Split-Path -Parent $dev
 $dirs.Add($devDir)
+$previewDir = Join-Path $work 'build\preview'
+$dirs.Add($previewDir)
 Assert-ICMReleaseItem $build -Directory
 foreach ($dir in $dirs) { Assert-ICMReleaseItem $dir -Directory }
+$owned[$preview] = Get-ICMReleaseHash $preview
 foreach ($name in $generated) {
     $path = Join-Path $devDir $name
     $owned[$path] = Get-ICMReleaseHash $path
+    if ($name -ne 'ICM.exe') {
+        $path = Join-Path $previewDir $name
+        $owned[$path] = Get-ICMReleaseHash $path
+    }
 }
 foreach ($dir in $dirs) {
     foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {

@@ -16,6 +16,13 @@ struct Simulated {
     Window* app{};
     wstring text;
     bool reopen{}, inspect{}, cancel{};
+    HANDLE exitHandle{};
+    bool allowExit{};
+    unsigned shows{}, receipts{};
+    DWORD trayPID{100};
+    HWND foundTray{};
+    WPARAM lastRequest{};
+    HWND tray() { return reinterpret_cast<HWND>(this); }
 } sim;
 
 BOOL iconCall(DWORD op, NOTIFYICONDATAW* data) {
@@ -42,11 +49,24 @@ BOOL editText(HWND, LPCWSTR value) {
                         reinterpret_cast<LPARAM>(sim.app->edit));
     return TRUE;
 }
+int readEditText(HWND edit, LPWSTR text, int capacity) {
+    assert(edit && edit==sim.app->edit && capacity>0);
+    const auto n=sim.text.copy(text,static_cast<size_t>(capacity-1));
+    text[n]=L'\0';
+    return static_cast<int>(n);
+}
 void showDuringHide(int mode) {
+    if(mode!=SW_HIDE)++sim.shows;
     if(mode!=SW_HIDE || !sim.reopen)return;
     sim.reopen=false;
     sim.app->show(sim.inspect?L"C:\\Other\\app.exe":L"");
     if(sim.cancel)sim.app->hide();
+}
+BOOL captureReceipt(HWND window,UINT message,WPARAM request,LPARAM pid) {
+    assert(window==sim.tray() && message==openAccepted && pid==GetCurrentProcessId());
+    ++sim.receipts;
+    sim.lastRequest=request;
+    return TRUE;
 }
 }
 
@@ -59,9 +79,15 @@ void showDuringHide(int mode) {
 #undef Shell_NotifyIconW
 #define SetWindowTextW editText
 #define GetWindowTextLengthW(h) int(sim.text.size())
-#define GetWindowTextW(h,buf,n) int(sim.text.copy(buf,n))
-#define FindWindowW(cls,title) static_cast<HWND>(nullptr)
+#define GetWindowTextW readEditText
+#define FindWindowW(cls,title) sim.foundTray
+#define requestOwnedTrayExit(h) (sim.exitHandle=(h),sim.allowExit)
+#define GetWindowThreadProcessId(h,p) (*(p)=sim.trayPID,1u)
+#define GetProcessId(h) 100u
+#define PostMessageW captureReceipt
+#define ReplyMessage(result) ((void)0)
 #define ShowWindow(how,mode) showDuringHide(mode)
+#define IsIconic(h) FALSE
 #define DestroyWindow(h) ((void)0)
 #define SetForegroundWindow(h) ((void)0)
 #define SetFocus(h) ((void)0)
@@ -82,7 +108,13 @@ void showDuringHide(int mode) {
 #undef GetDpiForWindow
 #undef SetFocus
 #undef SetForegroundWindow
+#undef IsIconic
 #undef ShowWindow
+#undef ReplyMessage
+#undef PostMessageW
+#undef GetProcessId
+#undef GetWindowThreadProcessId
+#undef requestOwnedTrayExit
 #undef DestroyWindow
 #undef FindWindowW
 #undef GetWindowTextW
@@ -103,8 +135,8 @@ std::vector<Connection> scanForDisplay(wstring& error) {
 void releaseDisplayCache() { ++sim.releases; }
 ULONGLONG readPauseDeadline(const Job&) { std::abort(); }
 std::vector<Rule> listRules(wstring&) { std::abort(); }
-wstring launchAction(HWND, Op, const Connection&, const wstring&, Job&) { std::abort(); }
-wstring openRuleViewer(HWND, HANDLE&) { std::abort(); }
+wstring launchAction(HWND, Op, const Connection&, const wstring&, Job&, bool&) { std::abort(); }
+wstring openRuleViewer(HWND, HANDLE&, bool&) { std::abort(); }
 wstring validateRule(const Rule&) { std::abort(); }
 bool canPause(const Connection&) { std::abort(); }
 bool canTerminate(const Connection&) { std::abort(); }
@@ -184,6 +216,29 @@ static void checkInspectionAlias() {
     }
     std::puts("PASS: long and short executable aliases match the same exact process path");
 }
+static void checkShutdownRequests() {
+    Window app;
+    app.host=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    assert(app.host);
+    app.page=Settings;
+    app.choose(Quit);
+    assert(sim.exitHandle==app.host && !app.closing && !app.hidden && !app.toast.empty());
+    const auto sender=reinterpret_cast<LPARAM>(sim.tray());
+    const auto before=sim.shows;
+    assert(app.onMessage(WM_APP+10,41,sender)==TRUE);
+    assert(app.lastOpenRequest==41 && sim.shows==before+1 && sim.receipts==1 && sim.lastRequest==41);
+    sim.allowExit=true;
+    app.choose(Quit);
+    assert(app.closing && app.hidden);
+    assert(app.onMessage(WM_APP+10,41,sender)==TRUE);
+    assert(sim.receipts==2 && sim.lastRequest==41 && sim.shows==before+1);
+    assert(app.onMessage(WM_APP+10,42,sender)==openUnavailable);
+    assert(app.onMessage(WM_APP+10,0,0)==openUnavailable);
+    sim.trayPID=101; // A replacement tray must not receive the stale receipt.
+    app.onMessage(WM_APP+10,41,sender);
+    assert(sim.receipts==2 && app.lastOpenRequest==41 && sim.shows==before+1);
+    std::puts("PASS: Settings exit failure and retry, late open receipts and shutdown deduplication");
+}
 int main() {
     using namespace icm;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -232,4 +287,5 @@ int main() {
     std::puts("PASS: bounded tray recovery, hidden controller cleanup and single-scan exact activation");
     checkReactivation();
     checkInspectionAlias();
+    checkShutdownRequests();
 }
